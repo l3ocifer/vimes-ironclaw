@@ -28,6 +28,10 @@ metadata:
 spec:
   secretName: vimes-leopaska-tls
   dnsNames: [vimes.leopaska.xyz]
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+    rotationPolicy: Always
   issuerRef:
     name: letsencrypt-prod
     kind: ClusterIssuer
