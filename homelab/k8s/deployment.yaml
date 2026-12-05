@@ -9,9 +9,9 @@ metadata:
     app.kubernetes.io/component: agent
     app.kubernetes.io/part-of: agents
 spec:
-  # PAUSED 2026-08-22 — inference lane reserved for laptop/dev setup until alef's 3090
-  # is back. Reversal: `git revert` this commit (see homelab docs/agents-inference-pause.md).
-  replicas: 0  # was: replicas: 1
+  # COMMISSIONED Gate 2 Step 1 (2026-12-05) on agent-fast lane after Gate 0 substrate fixes
+  # and claude-mem integration; vimes-audit / vimes-siem-watch CronJobs stay suspended initially.
+  replicas: 1
   strategy:
     type: Recreate                    # state PVC is RWO
   selector:
@@ -141,7 +141,7 @@ spec:
             - { name: CLI_ENABLED, value: "false" }
             - { name: LLM_BACKEND, value: "openai_compatible" }
             - { name: LLM_BASE_URL, value: "http://litellm.inference.svc.cluster.local:4000/v1" }
-            - { name: LLM_MODEL, value: "chat" }
+            - { name: LLM_MODEL, value: "agent-fast" }
             - name: LLM_API_KEY
               valueFrom:
                 secretKeyRef:
