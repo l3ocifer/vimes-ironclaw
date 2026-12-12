@@ -9,9 +9,9 @@ metadata:
     app.kubernetes.io/component: agent
     app.kubernetes.io/part-of: agents
 spec:
-  # COMMISSIONED Gate 2 Step 1 (2026-12-05) on agent-fast lane after Gate 0 substrate fixes
-  # and claude-mem integration; vimes-audit / vimes-siem-watch CronJobs stay suspended initially.
-  replicas: 1
+  # Paused by Leo. Resume through a separate reviewed change after the
+  # isolated preflight. Keep the state claim and database in place.
+  replicas: 0
   strategy:
     type: Recreate                    # state PVC is RWO
   selector:
