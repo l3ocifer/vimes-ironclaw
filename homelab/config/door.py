@@ -6,7 +6,8 @@ It runs beside the agent, whose own server listens inside the pod only.
 In:  POST /review takes lines of codes and nothing else, and only while his limits
      hold and his stop switch is off. GET /ready says whether it would.
 Out: his model requests, to the shared `fleet` model only, and only while a review is
-     open, so old or scheduled work can't start by itself. The gateway wants his name
+     open, so old or scheduled work can't start by itself. Each review carries a new
+     code, and a request without it comes from another turn. The gateway wants his name
      on each one, which his software can't send, so this adds it with his key. Tools
      that aren't on his list are removed from each request, and a reply that calls one
      anyway never reaches him. That holds whatever his settings say.
@@ -17,6 +18,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import struct
@@ -39,12 +41,10 @@ REVIEW_BODY = 96 * 1024
 MODEL_SECONDS = 190
 REVIEW_SECONDS = 240
 CHECK_EVERY = 30
-# A turn that got no answer may still be running. It must have gone quiet for this long.
-QUIET_SECONDS = 30
 
 model_slots = threading.BoundedSemaphore(4)
 one_review = threading.Lock()
-current = SimpleNamespace(review=None, stray=float("-inf"))  # `stray`: when he last asked the model outside a review
+current = SimpleNamespace(review=None)
 state = ["still starting"]  # Runtime limits. The stop switch is checked live.
 noted = set()
 
@@ -162,6 +162,7 @@ class Review:
     """One batch that was let in. Each model request belongs to one review and ends with it."""
 
     def __init__(self):
+        self.code = secrets.token_hex(8)
         self.over, self.links, self.lock, self.closed = None, set(), threading.Lock(), threading.Event()
 
     def add(self, link):
@@ -170,16 +171,20 @@ class Review:
                 raise ValueError(self.over)
             self.links.add(link)
 
-    def end(self, why):
-        """The first reason stays, so letting go of the stop switch brings nothing back."""
+    def remove(self, link):
         with self.lock:
-            self.over = self.over or why
+            self.links.discard(link)
+
+    def end(self, why):
+        """What had ended it before, or None. That reason stays, so letting go of the
+        stop switch brings nothing back."""
+        with self.lock:
+            before, self.over = self.over, self.over or why
             links, self.links = self.links, set()
-        if links:
-            current.stray = time.monotonic()
         for link in links:
             interrupt(link)
         self.closed.set()
+        return before
 
     def problem(self):
         if stopped := stop_problem():
@@ -245,7 +250,6 @@ class Model(Handler):
     def unavailable(self):
         problem = self.review.problem() if self.review else stop_problem() or "no review is open"
         if problem:
-            current.stray = time.monotonic()
             note("refused a model request: " + problem)
         return problem
 
@@ -261,12 +265,16 @@ class Model(Handler):
             raw = self.body(MODEL_BODY)
             if raw is None:
                 return None
+            ours = self.review.code.encode() in raw
             body = dress(raw)
             del raw
             if problem := self.unavailable():
                 return self.refuse(403, problem)
             if body is None:
                 return self.refuse(400, f"only the {MODEL} model is passed on")
+            if not ours:
+                note("refused a model request from another turn")
+                return self.refuse(403, "not part of this review")
             return self.forward(body)
         finally:
             model_slots.release()
@@ -311,7 +319,7 @@ class Model(Handler):
         finally:
             if timer is not None:
                 timer.cancel()
-            self.review.links.discard(link)
+            self.review.remove(link)
             upstream.close()
 
     def pieces(self, answer, deadline, streamed):
@@ -388,8 +396,6 @@ class Door(Handler):
             return self.refuse(409, "busy with another batch")
         review = Review()
         try:
-            if time.monotonic() - current.stray < QUIET_SECONDS:
-                return self.refuse(409, "an earlier turn may still be running")
             found = problems()
             state[:] = found
             found = with_stop(found)
@@ -398,15 +404,18 @@ class Door(Handler):
                 return self.refuse(503, "; ".join(found))
             current.review = review
             threading.Thread(target=review.guard, daemon=True).start()
-            answer = agent.ask(text, time.monotonic() + REVIEW_SECONDS)
-            if stopped := review.problem():
+            deadline = time.monotonic() + REVIEW_SECONDS
+            answer = agent.ask(f"{text.rstrip()}\nreview={review.code}", deadline)
+            time_left(deadline)
+            review.problem()
+            if stopped := review.end("the review is over"):
                 log("dropped his answer: " + stopped)
                 return self.refuse(503, stopped)
-            review.end("the review is over")
             return self.reply(200, {"answer": answer})
         except Exception as error:
-            current.stray = time.monotonic()
             log(f"no answer from him ({type(error).__name__})")
+            if stopped := review.problem():
+                return self.refuse(503, stopped)
             return self.refuse(502, "no answer from him")
         finally:
             current.review = None

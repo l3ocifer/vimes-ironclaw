@@ -125,6 +125,23 @@ class AgentTest(unittest.TestCase):
         self.assertEqual((sent[2][1]["content"], sent[2][1]["thread_id"]), (BATCH, "t1"))
         self.assertEqual(len(sent), 7)
 
+    def test_a_blank_finished_answer_is_returned_when_the_time_is_up(self):
+        for content in (" \n", None, ["STATUS"]):
+            now = 0
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            def call(path, body=None, *, timeout=10):
+                return {"/session": {"session_channel_extension_id": "web-app"}, "/threads": {"thread": {"thread_id": "t1"}},
+                        "/channels/web-app/messages": {"outcome": "submitted"}}.get(path) or {
+                            "messages": [{"kind": "assistant", "status": "finalized", "content": content}]}
+
+            with self.subTest(content=content), mock.patch.object(agent, "call", call), mock.patch.object(
+                    agent, "time", mock.Mock(monotonic=lambda: now, sleep=sleep)):
+                self.assertEqual(agent.ask(BATCH, 6), "")
+
     def test_each_step_of_ask_has_only_the_time_left(self):
         now = 0
         timeouts = []
