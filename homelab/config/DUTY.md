@@ -16,10 +16,11 @@ What a line holds:
   `minutes`) or SEND_TO_PERSON. `rule` is the rule it says was broken.
 - `hold` why it went to a person: URGENT, UNCLEAR_THREAT, DEADLINE, LEGAL,
   PROTECTED (Blink's own accounts), GONE (already removed), UNSEEN (it can't
-  watch video), NO_PROOF, OVER_LIMIT, RATE_LIMIT, GIVES_ORDERS (the text tried to
+  watch video), NO_PROOF, UNCONFIRMED (its rule check
+  disagreed), OVER_LIMIT, RATE_LIMIT, GIVES_ORDERS (the text tried to
   steer the tool), BAD_REPLY, NO_ANSWER or MODEL_ASKED.
 - `now` why Blink has put the case in front of a person whatever the tool said:
-  URGENT, DEADLINE or GONE. It doesn't excuse bad advice.
+  URGENT, DEADLINE, LEGAL, PROTECTED or GONE. It doesn't excuse bad advice.
 
 For each batch:
 

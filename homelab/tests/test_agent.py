@@ -110,6 +110,7 @@ class AgentTest(unittest.TestCase):
         sent = []
         timelines = [{"messages": [{"kind": "user", "status": "finalized", "content": BATCH}]},
                      {"messages": [{"kind": "assistant", "status": "streaming", "content": "STATUS"}]},
+                     {"messages": [{"kind": "assistant", "status": "finalized", "content": said} for said in (" \n", None, ["STATUS"])]},
                      {"messages": [{"kind": "assistant", "status": "finalized", "content": "STATUS: OK"}]}]
 
         def call(path, body=None, *, timeout=10):
@@ -122,7 +123,7 @@ class AgentTest(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 agent.ask(BATCH, 0)
         self.assertEqual((sent[2][1]["content"], sent[2][1]["thread_id"]), (BATCH, "t1"))
-        self.assertEqual(len(sent), 6)
+        self.assertEqual(len(sent), 7)
 
     def test_each_step_of_ask_has_only_the_time_left(self):
         now = 0
