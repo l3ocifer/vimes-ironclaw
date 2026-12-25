@@ -39,6 +39,9 @@ FIXED = frozenset({
 })
 # If these are missing from the list, the list is not one we understand.
 MUST_SEE = ALLOWED | {"builtin.shell", "builtin.http", "builtin.read_file"}
+POLL_SECONDS = 2
+# How long before the deadline an answer without words is passed on.
+LAST_SECONDS = 5
 # What the desk may send: a heading, then up to 40 lines of codes.
 CODES = re.compile(
     r"Blink moderation batch ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?Z), ([0-9]{1,2}) cases\."
@@ -160,17 +163,16 @@ def ask(text, deadline):
     if sent.get("outcome") != "submitted":
         raise RuntimeError("not accepted")
     finished = False
-    try:
-        while True:
-            time.sleep(max(0, min(2, deadline - time.monotonic())))
-            for message in reversed(in_time(f"/threads/{thread}/timeline").get("messages", [])):
-                said = message.get("content")
-                if (message.get("kind"), message.get("status")) != ("assistant", "finalized"):
-                    continue
-                if isinstance(said, str) and said.strip():
-                    return said
-                finished = True
-    except TimeoutError:
-        if finished:
-            return ""  # the desk counts this as an answer it can't use
-        raise
+    while True:
+        time.sleep(max(0, min(POLL_SECONDS, deadline - time.monotonic())))
+        for message in reversed(in_time(f"/threads/{thread}/timeline").get("messages", [])):
+            said = message.get("content")
+            if (message.get("kind"), message.get("status")) != ("assistant", "finalized"):
+                continue
+            if isinstance(said, str) and said.strip():
+                return said
+            finished = True
+        # He may still say more, so an empty answer waits, but not past the door's own
+        # deadline: the desk counts "" as an answer it can't use, and a late one as none.
+        if finished and deadline - time.monotonic() <= LAST_SECONDS:
+            return ""

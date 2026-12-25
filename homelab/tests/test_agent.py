@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "config"))
 import agent
+import door
 
 BATCH = ("Blink moderation batch 2026-12-25T10:52Z, 2 cases.\n"
          "case=C1 reason=SPAM about=COMMENT advice=TIMEOUT minutes=10 rule=SPAM\n"
@@ -125,7 +126,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual((sent[2][1]["content"], sent[2][1]["thread_id"]), (BATCH, "t1"))
         self.assertEqual(len(sent), 7)
 
-    def test_a_blank_finished_answer_is_returned_when_the_time_is_up(self):
+    def test_a_blank_finished_answer_is_returned_just_before_the_time_is_up(self):
         for content in (" \n", None, ["STATUS"]):
             now = 0
 
@@ -140,7 +141,19 @@ class AgentTest(unittest.TestCase):
 
             with self.subTest(content=content), mock.patch.object(agent, "call", call), mock.patch.object(
                     agent, "time", mock.Mock(monotonic=lambda: now, sleep=sleep)):
-                self.assertEqual(agent.ask(BATCH, 6), "")
+                self.assertEqual(agent.ask(BATCH, 60), "")
+                self.assertTrue(60 - agent.LAST_SECONDS <= now < 60, now)
+
+    def test_a_blank_answer_reaches_the_desk_through_the_door(self):
+        blank = {"messages": [{"kind": "assistant", "status": "finalized", "content": ""}]}
+        answers = {"/session": {"session_channel_extension_id": "web-app"}, "/threads": {"thread": {"thread_id": "t1"}},
+                   "/channels/web-app/messages": {"outcome": "submitted"}}
+        with mock.patch.object(agent, "call", lambda path, body=None, *, timeout=10: answers.get(path) or blank), \
+                mock.patch.multiple(agent, POLL_SECONDS=0.05, LAST_SECONDS=0.4), mock.patch.multiple(door, REVIEW_SECONDS=1, problems=lambda: []), \
+                mock.patch.dict(os.environ, HARDSTOP_PATH="/nonexistent/stop"):
+            desk = mock.Mock(path="/review", body=lambda _: BATCH.encode())
+            door.Door.do_POST(desk)
+        desk.reply.assert_called_once_with(200, {"answer": ""})
 
     def test_each_step_of_ask_has_only_the_time_left(self):
         now = 0
