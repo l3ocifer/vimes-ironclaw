@@ -161,6 +161,20 @@ class DoorTest(unittest.TestCase):
             self.assertEqual(self.review()[0], 409)
         self.assertEqual(self.review()[0], 200)
 
+    def test_the_door_is_free_before_its_answer_goes_out(self):
+        reply, busy = door.Handler.reply, []
+
+        def watched(handler, status, body):
+            busy.append((status, door.one_review.locked(), door.current.review))
+            reply(handler, status, body)
+        with mock.patch.object(door.Handler, "reply", watched):
+            self.review()
+            with mock.patch.object(agent, "ask", side_effect=RuntimeError):
+                self.review()
+            self.stop.touch()
+            self.review()
+        self.assertEqual(busy, [(200, False, None), (502, False, None), (503, False, None)])
+
     def test_a_failed_turn_frees_the_door(self):
         for kind in (RuntimeError, ConnectionError):
             with self.subTest(kind=kind), mock.patch.object(agent, "ask", side_effect=kind("secret words")):

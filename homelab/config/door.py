@@ -368,6 +368,36 @@ class Model(Handler):
         return fine
 
 
+def take(text):
+    """One batch to him: a status, and his words or why there are none."""
+    review = Review()
+    try:
+        found = problems()
+        state[:] = found
+        found = with_stop(found)
+        if found:
+            log("turned a batch away: " + "; ".join(found))
+            return 503, "; ".join(found)
+        current.review = review
+        threading.Thread(target=review.guard, daemon=True).start()
+        deadline = time.monotonic() + REVIEW_SECONDS
+        answer = agent.ask(f"{text.rstrip()}\nreview={review.code}", deadline)
+        time_left(deadline)
+        review.problem()
+        if stopped := review.end("the review is over"):
+            log("dropped his answer: " + stopped)
+            return 503, stopped
+        return 200, answer
+    except Exception as error:
+        log(f"no answer from him ({type(error).__name__})")
+        if stopped := review.problem():
+            return 503, stopped
+        return 502, "no answer from him"
+    finally:
+        current.review = None
+        review.end("the review is over")
+
+
 class Door(Handler):
     """The desk's way in."""
 
@@ -394,33 +424,12 @@ class Door(Handler):
             return self.refuse(422, "codes only")
         if not one_review.acquire(blocking=False):
             return self.refuse(409, "busy with another batch")
-        review = Review()
         try:
-            found = problems()
-            state[:] = found
-            found = with_stop(found)
-            if found:
-                log("turned a batch away: " + "; ".join(found))
-                return self.refuse(503, "; ".join(found))
-            current.review = review
-            threading.Thread(target=review.guard, daemon=True).start()
-            deadline = time.monotonic() + REVIEW_SECONDS
-            answer = agent.ask(f"{text.rstrip()}\nreview={review.code}", deadline)
-            time_left(deadline)
-            review.problem()
-            if stopped := review.end("the review is over"):
-                log("dropped his answer: " + stopped)
-                return self.refuse(503, stopped)
-            return self.reply(200, {"answer": answer})
-        except Exception as error:
-            log(f"no answer from him ({type(error).__name__})")
-            if stopped := review.problem():
-                return self.refuse(503, stopped)
-            return self.refuse(502, "no answer from him")
+            status, said = take(text)
         finally:
-            current.review = None
-            review.end("the review is over")
             one_review.release()
+        # Only now, or the desk's next batch could still find the door busy.
+        return self.reply(200, {"answer": said}) if status == 200 else self.refuse(status, said)
 
 
 def main():
