@@ -169,6 +169,11 @@ def ask(text, deadline):
             messages = in_time(f"/threads/{thread}/timeline", keep=LAST_SECONDS / 2 if last else LAST_SECONDS).get("messages", [])
         except TimeoutError:  # One slow read says nothing about his answer.
             messages = []
+        except urllib.error.HTTPError as error:  # Nor does a runtime that is busy for a moment.
+            if error.code < 500 and error.code != 429:
+                raise
+            error.close()
+            messages = []
         for message in reversed(messages):
             said = message.get("content")
             if (message.get("kind"), message.get("status")) != ("assistant", "finalized"):

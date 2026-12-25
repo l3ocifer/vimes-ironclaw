@@ -158,6 +158,8 @@ class AgentTest(unittest.TestCase):
                         "/channels/web-app/messages": {"outcome": "submitted"}}[path]
             reads.append(now)
             _, takes, said = [entry for entry in told if entry[0] <= now][-1]
+            if isinstance(said, int):
+                raise urllib.error.HTTPError(path, said, "no", None, None)
             sleep(min(takes, timeout))
             if takes > timeout:
                 raise TimeoutError
@@ -177,6 +179,14 @@ class AgentTest(unittest.TestCase):
     def test_a_slow_read_is_tried_again(self):
         self.assertEqual(self.answered(240, (0, 0, []), (2, 0, [""]), (4, 60, []), (12, 0, ["", "STATUS: OK"])), "STATUS: OK")
         self.assertEqual(self.answered(240, (0, 0, []), (2, 0, [""]), (200, 60, [])), "")
+
+    def test_a_busy_runtime_is_asked_again(self):
+        for code in (429, 500, 503):
+            self.assertEqual(self.answered(240, (0, 0, code), (30, 0, ["STATUS: OK"])), "STATUS: OK")
+        self.assertEqual(self.answered(240, (0, 0, [""]), (200, 0, 503)), "")
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.answered(240, (0, 0, 401))
+        refused.exception.close()
 
     def test_an_answer_just_before_the_end_is_read(self):
         self.assertEqual(self.answered(240, (0, 0, []), (238, 0, ["STATUS: OK"])), "STATUS: OK")
