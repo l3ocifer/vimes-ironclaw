@@ -41,7 +41,7 @@ FIXED = frozenset({
 MUST_SEE = ALLOWED | {"builtin.shell", "builtin.http", "builtin.read_file"}
 POLL_SECONDS = 2
 # How long before the deadline an answer without words is passed on.
-LAST_SECONDS = 5
+LAST_SECONDS = 2
 # What the desk may send: a heading, then up to 40 lines of codes.
 CODES = re.compile(
     r"Blink moderation batch ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?Z), ([0-9]{1,2}) cases\."
@@ -147,8 +147,8 @@ def problems():
 
 
 def ask(text, deadline):
-    def in_time(path, body=None):
-        left = deadline - time.monotonic()
+    def in_time(path, body=None, keep=0):
+        left = deadline - keep - time.monotonic()
         if left <= 0:
             raise TimeoutError
         answer = call(path, body, timeout=min(10, left))
@@ -162,17 +162,24 @@ def ask(text, deadline):
                    {"content": text, "thread_id": thread, "client_action_id": str(uuid.uuid4())})
     if sent.get("outcome") != "submitted":
         raise RuntimeError("not accepted")
-    finished = False
-    while True:
-        time.sleep(max(0, min(POLL_SECONDS, deadline - time.monotonic())))
-        for message in reversed(in_time(f"/threads/{thread}/timeline").get("messages", [])):
+    blank = last = False
+    while not last:
+        last = deadline - time.monotonic() <= LAST_SECONDS
+        try:
+            messages = in_time(f"/threads/{thread}/timeline", keep=LAST_SECONDS / 2 if last else LAST_SECONDS).get("messages", [])
+        except TimeoutError:  # One slow read says nothing about his answer.
+            messages = []
+        for message in reversed(messages):
             said = message.get("content")
             if (message.get("kind"), message.get("status")) != ("assistant", "finalized"):
                 continue
             if isinstance(said, str) and said.strip():
                 return said
-            finished = True
-        # He may still say more, so an empty answer waits, but not past the door's own
-        # deadline: the desk counts "" as an answer it can't use, and a late one as none.
-        if finished and deadline - time.monotonic() <= LAST_SECONDS:
-            return ""
+            blank = True
+        if not last:
+            time.sleep(max(0, min(POLL_SECONDS, deadline - LAST_SECONDS - time.monotonic())))
+    # He may still say more after an empty message, so it only counts now. It goes out before the
+    # door's own deadline: the desk counts "" as an answer it can't use, and a late one as none.
+    if blank:
+        return ""
+    raise TimeoutError

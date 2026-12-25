@@ -144,6 +144,44 @@ class AgentTest(unittest.TestCase):
                 self.assertEqual(agent.ask(BATCH, 60), "")
                 self.assertTrue(60 - agent.LAST_SECONDS <= now < 60, now)
 
+    def answered(self, deadline, *told):
+        """ask() with a made-up clock. told: (from when, seconds a read takes, what the timeline then holds)."""
+        now, reads = 0, []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def call(path, body=None, *, timeout=10):
+            if not path.endswith("/timeline"):
+                return {"/session": {"session_channel_extension_id": "web-app"}, "/threads": {"thread": {"thread_id": "t1"}},
+                        "/channels/web-app/messages": {"outcome": "submitted"}}[path]
+            reads.append(now)
+            _, takes, said = [entry for entry in told if entry[0] <= now][-1]
+            sleep(min(takes, timeout))
+            if takes > timeout:
+                raise TimeoutError
+            return {"messages": [{"kind": "assistant", "status": "finalized", "content": text} for text in said]}
+
+        with mock.patch.object(agent, "call", call), mock.patch.object(
+                agent, "time", mock.Mock(monotonic=lambda: now, sleep=sleep)):
+            answer = agent.ask(BATCH, deadline)
+        self.assertLess(now, deadline)
+        self.assertTrue(reads)
+        return answer
+
+    def test_an_answer_after_an_empty_message_still_counts(self):
+        self.assertEqual(self.answered(240, (0, 0, []), (234, 0, [""]), (237, 0, ["", "STATUS: OK"])), "STATUS: OK")
+        self.assertEqual(self.answered(4.5, (0, 0, [""]), (2.4, 0, ["", "STATUS: OK"])), "STATUS: OK")
+
+    def test_a_slow_read_is_tried_again(self):
+        self.assertEqual(self.answered(240, (0, 0, []), (2, 0, [""]), (4, 60, []), (12, 0, ["", "STATUS: OK"])), "STATUS: OK")
+        self.assertEqual(self.answered(240, (0, 0, []), (2, 0, [""]), (200, 60, [])), "")
+
+    def test_an_answer_just_before_the_end_is_read(self):
+        self.assertEqual(self.answered(240, (0, 0, []), (238, 0, ["STATUS: OK"])), "STATUS: OK")
+        self.assertEqual(self.answered(1.5, (0, 0, ["STATUS: OK"])), "STATUS: OK")
+
     def test_a_blank_answer_reaches_the_desk_through_the_door(self):
         blank = {"messages": [{"kind": "assistant", "status": "finalized", "content": ""}]}
         answers = {"/session": {"session_channel_extension_id": "web-app"}, "/threads": {"thread": {"thread_id": "t1"}},
@@ -176,8 +214,8 @@ class AgentTest(unittest.TestCase):
               mock.patch.object(agent, "time", mock.Mock(monotonic=lambda: now, sleep=sleep)),
               self.assertRaises(TimeoutError)):
             agent.ask(BATCH, 12)
-        self.assertEqual(timeouts, [10, 9, 6, 1])
-        self.assertEqual(now, 12)
+        self.assertEqual(timeouts, [10, 9, 6, 1, 1])
+        self.assertEqual(now, 12 - agent.LAST_SECONDS)
 
 
 class RuntimeHTTP(BaseHTTPRequestHandler):
