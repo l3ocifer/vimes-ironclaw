@@ -6,13 +6,18 @@ database, so settle() puts it right on every start and problems() rechecks it.
 door.py removes the same tools from his model requests, which also covers the few
 IronClaw adds without listing them.
 """
+import http.client
 import json
 import os
 import re
+import socket
+import threading
 import time
 import urllib.error
-import urllib.request
 import uuid
+from contextlib import suppress
+from datetime import datetime
+from urllib.parse import urlsplit
 
 BASE = "http://127.0.0.1:3000/api/webchat/v2"
 SETTINGS = "/settings/tools"
@@ -36,22 +41,60 @@ FIXED = frozenset({
 MUST_SEE = ALLOWED | {"builtin.shell", "builtin.http", "builtin.read_file"}
 # What the desk may send: a heading, then up to 40 lines of codes.
 CODES = re.compile(
-    r"Blink moderation batch [0-9TZ:-]{17,20}, ([0-9]{1,2}) cases\."
-    r"(\ncase=C[0-9]{1,2} reason=[A-Z_]{1,24} about=[A-Z_]{1,24} advice=[A-Z_]{1,24}( minutes=[0-9]{1,4})?"
-    r"( rule=[A-Z_]{1,24})?( hold=[A-Z_]{1,24})?( now=[A-Z_]{1,24})?){1,40}", re.ASCII)
+    r"Blink moderation batch ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?Z), ([0-9]{1,2}) cases\."
+    r"(\ncase=C[0-9]{1,2} reason=[A-Z0-9_]{1,24} about=[A-Z_]{1,24} advice=[A-Z0-9_]{1,24}( minutes=[0-9]{1,4})?"
+    r"( rule=[A-Z0-9_]{1,24})?( hold=[A-Z0-9_]{1,24})?( now=[A-Z0-9_]{1,24})?){1,40}", re.ASCII)
 
 
 def fits(text):
     found = CODES.fullmatch(text)
-    return bool(found) and int(found[1]) == text.count("\n")
+    if not found or int(found[2]) != text.count("\n"):
+        return False
+    try:
+        datetime.fromisoformat(found[1])
+    except ValueError:
+        return False
+    return True
 
 
-def call(path, body=None):
-    request = urllib.request.Request(
-        BASE + path, None if body is None else json.dumps(body).encode(),
-        {"Authorization": "Bearer " + os.environ["RUNTIME_TOKEN"], "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=10) as answer:
-        return json.loads(answer.read(4 * 1024 * 1024))
+def call(path, body=None, *, timeout=10):
+    deadline = time.monotonic() + timeout
+    target = urlsplit(BASE)
+    method, data = ("GET", None) if body is None else ("POST", json.dumps(body).encode())
+    headers = {"Authorization": "Bearer " + os.environ["RUNTIME_TOKEN"], "Content-Type": "application/json"}
+    link = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
+    timer = None
+    try:
+        link.connect()
+        sock = link.sock
+
+        def interrupt():
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        # Bound the whole call, even if the runtime keeps sending partial data.
+        timer = threading.Timer(left, interrupt)
+        timer.daemon = True
+        timer.start()
+        link.request(method, target.path + path, data, headers)
+        with link.getresponse() as answer:
+            if not 200 <= answer.status < 300:
+                raise urllib.error.HTTPError(BASE + path, answer.status, answer.reason, answer.headers, None)
+            raw = answer.read(4 * 1024 * 1024)
+    except (ConnectionError, http.client.HTTPException) as error:
+        if time.monotonic() >= deadline:
+            raise TimeoutError from error
+        raise
+    finally:
+        if timer is not None:
+            timer.cancel()
+        link.close()
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    return json.loads(raw)
 
 
 def wanted(name):
@@ -78,6 +121,7 @@ def change(path, body):
         except urllib.error.HTTPError as error:
             if error.code != 429:
                 raise
+            error.close()
             time.sleep(5)
     raise TimeoutError
 
@@ -100,15 +144,24 @@ def problems():
 
 
 def ask(text, deadline):
-    channel = call("/session")["session_channel_extension_id"]
-    thread = call("/threads", {"client_action_id": str(uuid.uuid4())})["thread"]["thread_id"]
-    sent = call(f"/channels/{channel}/messages",
-                {"content": text, "thread_id": thread, "client_action_id": str(uuid.uuid4())})
+    def in_time(path, body=None):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        answer = call(path, body, timeout=min(10, left))
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        return answer
+
+    channel = in_time("/session")["session_channel_extension_id"]
+    thread = in_time("/threads", {"client_action_id": str(uuid.uuid4())})["thread"]["thread_id"]
+    sent = in_time(f"/channels/{channel}/messages",
+                   {"content": text, "thread_id": thread, "client_action_id": str(uuid.uuid4())})
     if sent.get("outcome") != "submitted":
         raise RuntimeError("not accepted")
-    while time.monotonic() < deadline:
-        time.sleep(2)
-        for message in reversed(call(f"/threads/{thread}/timeline").get("messages", [])):
+    while (left := deadline - time.monotonic()) > 0:
+        time.sleep(min(2, left))
+        for message in reversed(in_time(f"/threads/{thread}/timeline").get("messages", [])):
             if message.get("kind") == "assistant" and message.get("status") == "finalized" and message.get("content"):
                 return message["content"]
     raise TimeoutError

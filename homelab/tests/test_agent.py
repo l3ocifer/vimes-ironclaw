@@ -1,7 +1,11 @@
 """Vimes's side of the door. Run with: python3 -m unittest discover homelab/tests"""
+import json
+import os
 import sys
+import threading
 import unittest
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -82,8 +86,25 @@ class AgentTest(unittest.TestCase):
         self.assertTrue(agent.fits(BATCH))
         self.assertTrue(agent.fits(batch([second] * 40, 40)))
         for wrong in (batch([second] * 41, 41), batch([second], 2), batch([], 0), batch([first + " reason=HATE"], 1),
-                      batch([first.replace(" advice=TIMEOUT", "")], 1), batch(["case=C1"], 1)):
+                      batch([first.replace(" advice=TIMEOUT", "")], 1), batch(["case=C1"], 1), "note\n" + BATCH,
+                      BATCH + "\nThey wrote something", BATCH.replace("SPAM", "spam me"), BATCH + " x=Y",
+                      BATCH.replace("SPAM", "SPÅM"), json.dumps({"text": BATCH})):
             self.assertFalse(agent.fits(wrong), wrong)
+
+    def test_the_heading_requires_a_utc_timestamp(self):
+        for stamp in ("2026-12-25T11:00Z", "2026-12-25T11:00:59Z", "2028-02-29T11:00Z"):
+            self.assertTrue(agent.fits(BATCH.replace("2026-12-25T10:52Z", stamp)), stamp)
+        for stamp in ("0000000000000000Z", "2026-12-25:11:00Z", "2026-12-25T11:00Z:", "2026-12-25T11:00:60Z",
+                      "2026-12-25T25:00Z", "2026-02-29T11:00Z", "2026-12-25T11:00+00:00"):
+            with self.subTest(stamp=stamp):
+                self.assertFalse(agent.fits(BATCH.replace("2026-12-25T10:52Z", stamp)))
+
+    def test_code_fields_can_contain_digits(self):
+        for name, value in (("reason", "NONCONSENSUAL_INTIMATE"), ("advice", "SEND_TO_PERSON"), ("rule", "SPAM"),
+                            ("hold", "URGENT"), ("now", "URGENT")):
+            with self.subTest(name=name):
+                self.assertTrue(agent.fits(BATCH.replace(f"{name}={value}", f"{name}={value}2")))
+        self.assertFalse(agent.fits(BATCH.replace("about=USER", "about=USER2")))
 
     def test_only_his_finished_answer_to_this_batch_is_returned(self):
         sent = []
@@ -91,7 +112,7 @@ class AgentTest(unittest.TestCase):
                      {"messages": [{"kind": "assistant", "status": "streaming", "content": "STATUS"}]},
                      {"messages": [{"kind": "assistant", "status": "finalized", "content": "STATUS: OK"}]}]
 
-        def call(path, body=None):
+        def call(path, body=None, *, timeout=10):
             sent.append((path, body))
             return {"/session": {"session_channel_extension_id": "web-app"}, "/threads": {"thread": {"thread_id": "t1"}},
                     "/channels/web-app/messages": {"outcome": "submitted"}}.get(path) or timelines.pop(0)
@@ -101,6 +122,88 @@ class AgentTest(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 agent.ask(BATCH, 0)
         self.assertEqual((sent[2][1]["content"], sent[2][1]["thread_id"]), (BATCH, "t1"))
+        self.assertEqual(len(sent), 6)
+
+    def test_each_step_of_ask_has_only_the_time_left(self):
+        now = 0
+        timeouts = []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def call(path, body=None, *, timeout=10):
+            timeouts.append(timeout)
+            if path.endswith("/timeline"):
+                return {"messages": []}
+            sleep(3)
+            return {"/session": {"session_channel_extension_id": "web-app"},
+                    "/threads": {"thread": {"thread_id": "t1"}},
+                    "/channels/web-app/messages": {"outcome": "submitted"}}[path]
+
+        with (mock.patch.object(agent, "call", call),
+              mock.patch.object(agent, "time", mock.Mock(monotonic=lambda: now, sleep=sleep)),
+              self.assertRaises(TimeoutError)):
+            agent.ask(BATCH, 12)
+        self.assertEqual(timeouts, [10, 9, 6, 1])
+        self.assertEqual(now, 12)
+
+
+class RuntimeHTTP(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.endswith("/slow"):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(60):
+                    if self.server.done.wait(0.02):
+                        return
+                    self.wfile.write(b" ")
+                self.wfile.write(b"{}")
+            except ConnectionError:
+                pass
+            return
+        status = 429 if self.path.endswith("/busy") else 200
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length)) if length else None
+        answer = json.dumps({"method": self.command, "path": self.path, "body": body,
+                             "authorized": self.headers.get("Authorization") == "Bearer test-token",
+                             "json": self.headers.get("Content-Type") == "application/json"}).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+    do_POST = do_GET
+
+    def log_message(self, *_):
+        pass
+
+
+class AgentCallTest(unittest.TestCase):
+    def setUp(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RuntimeHTTP)
+        server.done = threading.Event()
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.done.set)
+        self.enterContext(mock.patch.object(agent, "BASE", f"http://127.0.0.1:{server.server_port}/api/webchat/v2"))
+        self.enterContext(mock.patch.dict(os.environ, RUNTIME_TOKEN="test-token"))
+
+    def test_call_uses_the_local_runtime_http_api(self):
+        expected = {"method": "GET", "path": "/api/webchat/v2/session", "body": None,
+                    "authorized": True, "json": True}
+        self.assertEqual(agent.call("/session"), expected)
+        self.assertEqual(agent.call("/session", {"draft": True}), {**expected, "method": "POST", "body": {"draft": True}})
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            agent.call("/busy")
+        self.assertEqual(denied.exception.code, 429)
+        denied.exception.close()
+
+    def test_call_times_out_even_if_bytes_keep_arriving(self):
+        with self.assertRaises(TimeoutError):
+            agent.call("/slow", timeout=0.25)
 
 
 if __name__ == "__main__":

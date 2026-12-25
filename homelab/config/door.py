@@ -11,15 +11,19 @@ Out: his model requests, to the shared `fleet` model only, and only while a revi
      that aren't on his list are removed from each request, and a reply that calls one
      anyway never reaches him. That holds whatever his settings say.
 
-agent.py has what differs between agents. Vimes and Quirm run the same door.py.
+agent.py has what differs between agents.
 """
 import http.client
 import json
 import os
 import re
+import signal
+import socket
+import struct
 import sys
 import threading
 import time
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -37,7 +41,7 @@ CHECK_EVERY = 30
 
 model_slots = threading.BoundedSemaphore(4)
 one_review = threading.Lock()
-state = ["still starting"]
+state = ["still starting"]  # Runtime limits. The stop switch is checked live.
 noted = set()
 
 
@@ -52,29 +56,44 @@ def note(message):
         log(message)
 
 
-def problems():
-    """Why he may not work right now. Empty means he may."""
+def stop_problem():
+    # Anything at this path counts, including a folder or a dangling symlink.
     try:
-        found = agent.problems()
+        os.lstat(os.environ["HARDSTOP_PATH"])
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "cannot check the stop switch"
+    return "the stop switch is on"
+
+
+def with_stop(found):
+    stopped = stop_problem()
+    return [stopped, *found] if stopped else found
+
+
+def problems():
+    """Why the runtime's limits may not hold right now."""
+    try:
+        return agent.problems()
     except Exception as error:  # an answer we can't read is never a pass
-        found = [f"no usable answer from the runtime ({type(error).__name__})"]
-    # `touch` on a leftover folder makes no file, so anything there counts as a stop.
-    if os.path.lexists(os.environ["HARDSTOP_PATH"]):
-        found = ["the stop switch is on", *found]
-    return found
+        return [f"no usable answer from the runtime ({type(error).__name__})"]
 
 
 def watch():
+    previous = list(state)
     while True:
         try:
             agent.settle()
         except Exception as error:
             log(f"could not apply his limits yet ({type(error).__name__})")
         found = problems()
-        if found != state:
-            log("; ".join(found) or "his limits hold")
         state[:] = found
-        time.sleep(5 if found else CHECK_EVERY)
+        current = with_stop(found)
+        if current != previous:
+            log("; ".join(current) or "his limits hold")
+        previous = current
+        time.sleep(5 if current else CHECK_EVERY)
 
 
 def dress(raw):
@@ -92,16 +111,21 @@ def dress(raw):
     kept = [tool for tool in offered if tool_name(tool) in agent.TOOLS]
     for name in sorted({str(tool_name(tool)) for tool in offered if tool not in kept}):
         note(f"kept a tool from him: {name}")
-    for key in ("functions", "function_call", "tool_choice") + (() if kept else ("parallel_tool_calls",)):
+    for key in ("functions", "function_call", "tool_choice", "web_search_options"):
         body.pop(key, None)
     if kept:
         body["tools"] = kept
+    else:
+        body.pop("parallel_tool_calls", None)
     return json.dumps(body).encode()
 
 
 def tool_name(tool):
-    function = tool.get("function") if isinstance(tool, dict) else None
-    return function.get("name") if isinstance(function, dict) else None
+    if not isinstance(tool, dict) or tool.get("type") != "function":
+        return None
+    function = tool.get("function")
+    name = function.get("name") if isinstance(function, dict) else None
+    return name if isinstance(name, str) else None
 
 
 def calls_only_his_tools(raw):
@@ -116,6 +140,18 @@ def calls_only_his_tools(raw):
         return True
     except (ValueError, AttributeError, KeyError, TypeError):
         return False
+
+
+def time_left(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def interrupt(link):
+    with suppress(OSError):
+        link.shutdown(socket.SHUT_RDWR)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -137,15 +173,28 @@ class Handler(BaseHTTPRequestHandler):
         """The whole request body, or None once a refusal has been sent."""
         lengths = self.headers.get_all("Content-Length") or []
         if len(lengths) != 1 or not lengths[0].isdecimal() or self.headers.get("Transfer-Encoding"):
-            self.refuse(411, "one plain length is required")
-            return None
-        if not 0 < int(lengths[0]) <= limit:
-            self.refuse(413, "wrong size")
-            return None
-        data = self.rfile.read(int(lengths[0]))
-        if len(data) != int(lengths[0]):
-            self.refuse(400, "the request was cut short")
-            return None
+            return self.refuse(411, "one plain length is required")
+        length = lengths[0].lstrip("0")
+        if not length or len(length) > len(str(limit)) or int(length) > limit:
+            return self.refuse(413, "wrong size")
+        size = int(length)
+        data = bytearray()
+        deadline = time.monotonic() + self.timeout
+        try:
+            while len(data) < size:
+                self.connection.settimeout(time_left(deadline))
+                piece = self.rfile.read1(min(65536, size - len(data)))
+                if not piece:
+                    break
+                data.extend(piece)
+        except TimeoutError:
+            data = None
+        finally:
+            self.connection.settimeout(self.timeout)
+        if data is None:
+            return self.refuse(408, "the request body timed out")
+        if len(data) != size:
+            return self.refuse(400, "the request was cut short")
         return data
 
     def log_message(self, *_):
@@ -155,70 +204,102 @@ class Handler(BaseHTTPRequestHandler):
 class Model(Handler):
     """His model requests. Listens inside the pod only."""
 
+    def unavailable(self):
+        if stopped := stop_problem():
+            return stopped
+        if not one_review.locked():
+            note("refused a model request while no review was open")
+            return "no review is open"
+        return None
+
     def do_POST(self):
         if self.path != CHAT:
             return self.refuse(404, "only chat requests are passed on")
-        if not one_review.locked():
-            note("refused a model request while no review was open")
-            return self.refuse(403, "no review is open")
-        raw = self.body(MODEL_BODY)
-        if raw is None:
-            return None
-        body = dress(raw)
-        if body is None:
-            return self.refuse(400, f"only the {MODEL} model is passed on")
+        if problem := self.unavailable():
+            return self.refuse(403, problem)
         if not model_slots.acquire(blocking=False):
             return self.refuse(429, "too many requests at once")
         try:
+            raw = self.body(MODEL_BODY)
+            if raw is None:
+                return None
+            body = dress(raw)
+            del raw
+            if problem := self.unavailable():
+                return self.refuse(403, problem)
+            if body is None:
+                return self.refuse(400, f"only the {MODEL} model is passed on")
             return self.forward(body)
         finally:
             model_slots.release()
 
     def forward(self, body):
-        target, deadline, started = urlsplit(os.environ["GATEWAY_URL"]), time.monotonic() + MODEL_SECONDS, False
+        target = urlsplit(os.environ["GATEWAY_URL"])
+        deadline = time.monotonic() + MODEL_SECONDS
         upstream = http.client.HTTPConnection(target.hostname, target.port, timeout=MODEL_SECONDS)
+        started, timer = False, None
         try:
+            upstream.connect()
+            # A socket timeout alone can be extended by a byte at a time, even in the headers.
+            timer = threading.Timer(time_left(deadline), interrupt, args=(upstream.sock,))
+            timer.daemon = True
+            timer.start()
             upstream.request("POST", CHAT, body, {
                 "Authorization": "Bearer " + os.environ["LLM_API_KEY"], "Content-Type": "application/json"})
-            link = upstream.sock
-            answer = upstream.getresponse()
-            kind = answer.getheader("Content-Type", "application/json")
-            for piece in self.pieces(answer, link, deadline, kind.startswith("text/event-stream")):
-                if not started:
-                    started = True
-                    self.send_response(answer.status)
-                    self.send_header("Content-Type", kind)
-                    self.end_headers()  # HTTP/1.0: closing the connection ends the answer
-                self.wfile.write(piece)
-                self.wfile.flush()
+            with upstream.getresponse() as answer:
+                kind = answer.getheader("Content-Type", "application/json")
+                streamed = kind.split(";", 1)[0].strip().lower() == "text/event-stream"
+                for piece in self.pieces(answer, deadline, streamed):
+                    self.connection.settimeout(min(self.timeout, time_left(deadline)))
+                    if not started:
+                        started = True
+                        self.send_response(answer.status)
+                        self.send_header("Content-Type", kind)
+                        self.end_headers()  # HTTP/1.0: closing the connection ends the answer
+                    self.wfile.write(piece)
+                    self.wfile.flush()
         except (OSError, http.client.HTTPException, ValueError) as error:
             log(f"model request failed ({type(error).__name__})")
-            if not started:
+            if started:
+                self.close_connection = True
+                # Close before the server can send its usual end-of-response FIN.
+                with suppress(OSError):  # the peer may already have disconnected
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.connection.close()
+            else:
                 self.refuse(502, "no usable answer from the model gateway")
         finally:
+            if timer is not None:
+                timer.cancel()
             upstream.close()
 
-    def pieces(self, answer, link, deadline, streamed):
+    def pieces(self, answer, deadline, streamed):
         """The reply, checked before each piece is passed on. A bad piece ends it."""
-        whole = b""
+        whole = bytearray()
+        done = False
         while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError
-            link.settimeout(left)
             piece = answer.readline(MODEL_LINE) if streamed else answer.read1(65536)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
             if not piece:
                 break
             if not streamed:
-                whole += piece
+                whole.extend(piece)
                 if len(whole) > MODEL_BODY:
                     raise ValueError
                 continue
             data = piece[5:].strip() if piece.startswith(b"data:") else b""
             if len(piece) == MODEL_LINE or data not in (b"", b"[DONE]") and not self.passes(data):
                 raise ValueError
+            if data == b"[DONE]" and piece.endswith(b"\n"):
+                done = True
             yield piece
-        if not streamed:
+        if answer.length:
+            raise http.client.IncompleteRead(whole, answer.length)
+        if streamed:
+            if not done:
+                raise ValueError("model stream ended without [DONE]")
+        else:
             if answer.status == 200 and not self.passes(whole):
                 raise ValueError
             yield whole
@@ -233,11 +314,16 @@ class Model(Handler):
 class Door(Handler):
     """The desk's way in."""
 
+    def reply(self, status, body):
+        with suppress(ConnectionError):  # the desk went away while we were replying
+            super().reply(status, body)
+
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"ok": True})
         if self.path == "/ready":
-            return self.reply(503 if state else 200, {"problems": list(state)})
+            found = with_stop(list(state))
+            return self.reply(503 if found else 200, {"problems": found})
         return self.refuse(404, "not here")
 
     def do_POST(self):
@@ -253,12 +339,12 @@ class Door(Handler):
             return self.refuse(409, "busy with another batch")
         try:
             found = problems()
+            state[:] = found
+            found = with_stop(found)
             if found:
                 log("turned a batch away: " + "; ".join(found))
                 return self.refuse(503, "; ".join(found))
             return self.reply(200, {"answer": agent.ask(text, time.monotonic() + REVIEW_SECONDS)})
-        except ConnectionError:
-            return None  # the desk went away
         except Exception as error:
             log(f"no answer from him ({type(error).__name__})")
             return self.refuse(502, "no answer from him")
@@ -267,6 +353,7 @@ class Door(Handler):
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     # A stray newline would otherwise land in an error message, key and all.
     for name in ("LLM_API_KEY", "RUNTIME_TOKEN"):
         if not re.fullmatch(r"[\x21-\x7e]+", os.environ[name]):

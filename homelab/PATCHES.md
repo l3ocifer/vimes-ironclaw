@@ -21,7 +21,7 @@ These did nothing, and one looked like a safety control:
 |---|---|
 | `ALLOW_LOCAL_TOOLS`, `AGENT_AUTO_APPROVE_TOOLS` | The tool settings in his database. Automatic approval starts **on**. See `config/agent.py`. |
 | `IRONCLAW_PERSONA_DIR` | `<reborn home>/<profile>/system/prompts/default-system.md` |
-| `HARDSTOP_PATH` | Still ignored by the runtime. `config/door.py` checks it on every batch: no new work gets in, but a turn in progress finishes. Set it with `kubectl -n agents-shared exec deploy/vimes -c ironclaw -- touch /data/HARDSTOP-VIMES`. |
+| `HARDSTOP_PATH` | The door checks it on every batch and model request. A turn in progress gets a `403` on its next model request. The door refuses work if the switch cannot be checked. Set it with `kubectl -n agents-shared exec deploy/vimes -c ironclaw -- touch /data/HARDSTOP-VIMES`. |
 | `LLM_MODEL` | `model` in `reborn-config.toml` wins. |
 
 Recheck this table on every release. Run `python3 -m unittest discover homelab/tests`
@@ -34,6 +34,8 @@ Scale to 0 first. Reverting the manifests does not undo two changes on his disk 
 his database:
 
 - His old system prompt is saved as `before-desk.md` beside `default-system.md`. Copy it back.
+  If `before-desk.md` says no system prompt existed before the desk posting, remove
+  `default-system.md` to restore that initial state.
 - Automatic approval and his tool settings live in `ironclaw_vimes`. Restore the copy
   made before his first start, or change them in his settings page.
 

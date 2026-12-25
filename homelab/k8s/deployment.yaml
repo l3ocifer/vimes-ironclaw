@@ -64,14 +64,18 @@ spec:
               mkdir -p "$prompts" /data/desk
               cp /etc/ironclaw/reborn/config.toml /data/reborn/config.toml
               # The runtime reads his character from this one file and
-              # ignores IRONCLAW_PERSONA_DIR. Keep the text from before this
-              # posting, so it can be put back.
-              if [ -f "$prompts/default-system.md" ] && [ ! -e "$prompts/before-desk.md" ]; then
-                cp "$prompts/default-system.md" "$prompts/before-desk.part"
+              # ignores IRONCLAW_PERSONA_DIR. Record the original prompt once.
+              cat /etc/ironclaw/persona/SOUL.md /etc/ironclaw/persona/DUTY.md \
+                > "$prompts/default-system.part"
+              if [ ! -e "$prompts/before-desk.md" ]; then
+                if [ -f "$prompts/default-system.md" ] && ! cmp -s "$prompts/default-system.md" "$prompts/default-system.part"; then
+                  cp "$prompts/default-system.md" "$prompts/before-desk.part"
+                else
+                  printf '%s\n' 'No system prompt existed before the desk posting.' > "$prompts/before-desk.part"
+                fi
                 mv "$prompts/before-desk.part" "$prompts/before-desk.md"
               fi
-              cat /etc/ironclaw/persona/SOUL.md /etc/ironclaw/persona/DUTY.md \
-                > "$prompts/default-system.md"
+              mv "$prompts/default-system.part" "$prompts/default-system.md"
           volumeMounts:
             - { name: state, mountPath: /data }
             - { name: reborn-config, mountPath: /etc/ironclaw/reborn, readOnly: true }
@@ -131,6 +135,10 @@ spec:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities: { drop: [ALL] }
+          startupProbe:
+            httpGet: { path: /health, port: review }
+            periodSeconds: 2
+            failureThreshold: 15
           livenessProbe:
             httpGet: { path: /health, port: review }
             periodSeconds: 30
