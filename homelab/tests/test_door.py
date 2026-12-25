@@ -221,8 +221,8 @@ class DoorTest(unittest.TestCase):
 
     def ask_model(self, path=door.CHAT, **body):
         """A request made while a review is open."""
-        if door.one_review.acquire(blocking=False):
-            self.addCleanup(door.one_review.release)
+        door.review_open.set()
+        self.addCleanup(door.review_open.clear)
         return self.send(self.model, path, json.dumps({"model": "fleet", "messages": [], **body}))
 
     def test_nothing_can_start_by_itself(self):
@@ -238,15 +238,50 @@ class DoorTest(unittest.TestCase):
             self.assertEqual(self.review(), (200, {"answer": 200}))
         self.assertEqual(self.send(self.model, door.CHAT, '{"model": "fleet"}').status, 403)
 
-    def test_the_stop_switch_refuses_model_requests_during_a_review(self):
+    def test_nothing_starts_while_his_limits_are_being_checked(self):
+        during = []
+
+        def check():
+            during.append(self.send(self.model, door.CHAT, '{"model": "fleet"}').status)
+            return ["a tool is on"]
+
+        with mock.patch.object(agent, "problems", check):
+            self.assertEqual(self.review()[0], 503)
+        self.assertEqual((during, self.gateway.seen), ([403], []))
+
+    def test_the_stop_switch_refuses_model_requests_and_the_answer_during_a_review(self):
+        refused = {"error": {"message": "the stop switch is on"}}
+        during = []
+
         def stopped(_, deadline):
             self.stop.touch()
             answer = self.ask_model()
-            return answer.status, json.loads(answer.read())
+            during.append((answer.status, json.loads(answer.read())))
+            return "STATUS: OK"
 
         with mock.patch.object(agent, "ask", stopped):
-            self.assertEqual(self.review(), (200, {"answer": [403, {"error": {"message": "the stop switch is on"}}]}))
-        self.assertEqual(self.gateway.seen, [])
+            self.assertEqual(self.review(), (503, refused))
+        self.assertEqual((during, self.gateway.seen), ([(403, refused)], []))
+
+    def test_the_stop_switch_drops_a_reply_already_on_its_way(self):
+        answer = self.first_stream_piece(TWO, END)
+        self.stop.touch()
+        self.gateway.go_on.set()
+        with self.assertRaises(ConnectionError):
+            answer.read()
+        self.stop.unlink()
+        self.gateway.kind, self.gateway.parts = "application/json", [b'{"choices": []}']
+        with mock.patch.object(door, "stop_problem", side_effect=[None, None, "the stop switch is on"]):
+            self.assertEqual(self.ask_model().status, 502)
+
+    def test_a_line_other_readers_would_split_is_held_back(self):
+        hidden = piece("terminal")
+        for part in (b": ping\r" + hidden, b"\xef\xbb\xbf" + hidden, b"event: x\n", b"data:" + b"[" * 200_000 + b"\n"):
+            with self.subTest(part=part[:12]):
+                self.gateway.parts = [part, END]
+                self.assertEqual(self.ask_model(stream=True).status, 502)
+        self.gateway.parts = [b": ping\r\n\r\n", ONE.replace(b"\n", b"\r\n"), END]
+        self.assertEqual(self.ask_model(stream=True).read(), b"".join(self.gateway.parts))
 
     def test_the_stop_switch_is_rechecked_before_forwarding(self):
         def read(handler, limit):

@@ -162,6 +162,7 @@ def ask(text, deadline):
     while (left := deadline - time.monotonic()) > 0:
         time.sleep(min(2, left))
         for message in reversed(in_time(f"/threads/{thread}/timeline").get("messages", [])):
-            if message.get("kind") == "assistant" and message.get("status") == "finalized" and message.get("content"):
-                return message["content"]
+            said = message.get("content")
+            if (message.get("kind"), message.get("status")) == ("assistant", "finalized") and isinstance(said, str) and said.strip():
+                return said
     raise TimeoutError

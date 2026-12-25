@@ -41,6 +41,7 @@ CHECK_EVERY = 30
 
 model_slots = threading.BoundedSemaphore(4)
 one_review = threading.Lock()
+review_open = threading.Event()  # set once his limits are known to hold
 state = ["still starting"]  # Runtime limits. The stop switch is checked live.
 noted = set()
 
@@ -100,7 +101,7 @@ def dress(raw):
     """His model request with his name on it and only his tools in it, or None."""
     try:
         body = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(body, dict) or body.get("model") != MODEL:
         return None
@@ -138,7 +139,7 @@ def calls_only_his_tools(raw):
                 if part.get("function_call") or names - agent.TOOLS - {None, ""}:
                     return False
         return True
-    except (ValueError, AttributeError, KeyError, TypeError):
+    except (ValueError, AttributeError, KeyError, TypeError, RecursionError):
         return False
 
 
@@ -207,7 +208,7 @@ class Model(Handler):
     def unavailable(self):
         if stopped := stop_problem():
             return stopped
-        if not one_review.locked():
+        if not review_open.is_set():
             note("refused a model request while no review was open")
             return "no review is open"
         return None
@@ -274,7 +275,7 @@ class Model(Handler):
             upstream.close()
 
     def pieces(self, answer, deadline, streamed):
-        """The reply, checked before each piece is passed on. A bad piece ends it."""
+        """The reply, checked before each piece is passed on. A bad piece ends it, and so does the stop switch."""
         whole = bytearray()
         done = False
         while True:
@@ -288,8 +289,13 @@ class Model(Handler):
                 if len(whole) > MODEL_BODY:
                     raise ValueError
                 continue
-            data = piece[5:].strip() if piece.startswith(b"data:") else b""
-            if len(piece) == MODEL_LINE or data not in (b"", b"[DONE]") and not self.passes(data):
+            self.still_wanted(done)
+            text = piece.rstrip(b"\n").removesuffix(b"\r")
+            # Other readers also end a line at a lone \r, so only plain lines go through.
+            if len(piece) == MODEL_LINE or b"\r" in text or text and not text.startswith((b"data:", b":")):
+                raise ValueError("not a plain line of a model reply")
+            data = text[5:].strip() if text.startswith(b"data:") else b""
+            if data not in (b"", b"[DONE]") and not self.passes(data):
                 raise ValueError
             if data == b"[DONE]" and piece.endswith(b"\n"):
                 done = True
@@ -300,9 +306,14 @@ class Model(Handler):
             if not done:
                 raise ValueError("model stream ended without [DONE]")
         else:
+            self.still_wanted()
             if answer.status == 200 and not self.passes(whole):
                 raise ValueError
             yield whole
+
+    def still_wanted(self, done=False):
+        if not done and (problem := self.unavailable()):
+            raise ValueError(problem)
 
     def passes(self, raw):
         fine = calls_only_his_tools(raw)
@@ -344,11 +355,17 @@ class Door(Handler):
             if found:
                 log("turned a batch away: " + "; ".join(found))
                 return self.refuse(503, "; ".join(found))
-            return self.reply(200, {"answer": agent.ask(text, time.monotonic() + REVIEW_SECONDS)})
+            review_open.set()
+            answer = agent.ask(text, time.monotonic() + REVIEW_SECONDS)
+            if stopped := stop_problem():
+                log("dropped his answer: " + stopped)
+                return self.refuse(503, stopped)
+            return self.reply(200, {"answer": answer})
         except Exception as error:
             log(f"no answer from him ({type(error).__name__})")
             return self.refuse(502, "no answer from him")
         finally:
+            review_open.clear()
             one_review.release()
 
 
