@@ -45,18 +45,6 @@ spec:
         runAsNonRoot: false
         fsGroup: 0
       initContainers:
-        # Ensure the deliverable dir exists and is owned by the agent uid.
-        # IronClaw's write_file tool resolves relative paths (the orchestrator
-        # dispatches workspace-relative `world/<file>.md`) against the process
-        # cwd — set to /data/graphs/vimes/pages below — so this dir must exist
-        # at boot or the container's workingDir would be invalid. Runs as uid
-        # 1000 (image USER `ironclaw`) so files the agent writes are owned by it.
-        - name: seed-graph-dir
-          image: busybox:1.37
-          securityContext: { runAsUser: 1000, runAsGroup: 0 }
-          command: ["sh", "-c", "mkdir -p /data/graphs/vimes/pages/world"]
-          volumeMounts:
-            - { name: graph-vimes, mountPath: /data/graphs/vimes }
         # Reborn reads $IRONCLAW_REBORN_HOME/config.toml and needs that home
         # writable, so the ConfigMap cannot be mounted there directly. Copy it
         # in on every start (same seed-a-writable-copy pattern frack/puck
@@ -72,12 +60,16 @@ spec:
             - -c
             - |
               set -e
-              mkdir -p /data/reborn/hosted-single-tenant/system/prompts
+              prompts=/data/reborn/hosted-single-tenant/system/prompts
+              mkdir -p "$prompts" /data/desk
               cp /etc/ironclaw/reborn/config.toml /data/reborn/config.toml
               # The runtime reads his character from this one file and
-              # ignores IRONCLAW_PERSONA_DIR.
+              # ignores IRONCLAW_PERSONA_DIR. Keep the text from before this
+              # posting, so it can be put back.
+              [ ! -f "$prompts/default-system.md" ] || [ -e "$prompts/before-desk.md" ] \
+                || cp "$prompts/default-system.md" "$prompts/before-desk.md"
               cat /etc/ironclaw/persona/SOUL.md /etc/ironclaw/persona/DUTY.md \
-                > /data/reborn/hosted-single-tenant/system/prompts/default-system.md
+                > "$prompts/default-system.md"
           volumeMounts:
             - { name: state, mountPath: /data }
             - { name: reborn-config, mountPath: /etc/ironclaw/reborn, readOnly: true }
@@ -109,33 +101,50 @@ spec:
           volumeMounts:
             - { name: pg-ca,     mountPath: /etc/homelab/pg-ca, readOnly: true }
             - { name: ca-bundle, mountPath: /etc/homelab/tls }
-        # Adds his name to his model requests, which the shared `fleet` model
-        # requires and IronClaw cannot send. Runs beside him for the pod's life
-        # and keeps the model key out of his own container.
-        - name: model-relay
+        # The one way in and out. Work reaches him only through it, as codes, and
+        # only while his limits hold and his stop switch is off. His model requests
+        # leave through it with his name, his key and his few allowed tools. It
+        # runs beside him for the pod's life. See config/door.py.
+        - name: door
           image: git.leopaska.xyz/leo/vimes-ironclaw:homelab
           imagePullPolicy: Always
           restartPolicy: Always
-          command: [python3, /etc/vimes/model_relay.py]
+          command: [python3, /etc/vimes/door.py]
           env:
             - { name: AGENT_ID, value: "vimes" }
             - { name: GATEWAY_URL, value: "http://litellm.inference.svc.cluster.local:4000" }
+            - { name: HARDSTOP_PATH, value: "/data/HARDSTOP-VIMES" }
+            - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
             - name: LLM_API_KEY
               valueFrom:
-                secretKeyRef:
-                  name: vimes-secrets
-                  key: LITELLM_API_KEY
+                secretKeyRef: { name: vimes-secrets, key: LITELLM_API_KEY }
+            - name: RUNTIME_TOKEN
+              valueFrom:
+                secretKeyRef: { name: vimes-secrets, key: A2A_BEARER_TOKEN }
+          ports:
+            - { name: review, containerPort: 8080, protocol: TCP }
           securityContext:
             runAsUser: 1000
             runAsNonRoot: true
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities: { drop: [ALL] }
+          livenessProbe:
+            httpGet: { path: /health, port: review }
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            httpGet: { path: /ready, port: review }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 1
           resources:
             requests: { cpu: "10m", memory: "32Mi" }
             limits:   { memory: "128Mi" }
           volumeMounts:
-            - { name: limits, mountPath: /etc/vimes, readOnly: true }
+            - { name: door, mountPath: /etc/vimes, readOnly: true }
+            - { name: state, mountPath: /data, readOnly: true }
       containers:
         - name: ironclaw
           image: git.leopaska.xyz/leo/vimes-ironclaw:homelab
@@ -151,24 +160,18 @@ spec:
           # `--no-onboard run` belonged to). `serve` is the long-running
           # command; Reborn's `run` only initializes a runtime shell and
           # exits, which would crashloop here.
-          args: ["serve", "--host", "0.0.0.0", "--port", "3000"]
-          # Root the process cwd at the Logseq graph's pages dir so the
-          # agent's filesystem write tool persists workspace-relative
-          # deliverables (e.g. `world/threats.md`) into the RWX graph the
-          # mission-orchestrator verifies. Without this, relative writes
-          # landed in the ephemeral /home/ironclaw and missions never closed.
-          workingDir: /data/graphs/vimes/pages
-          ports:
-            - { name: gateway, containerPort: 3000, protocol: TCP }
-            - { name: metrics, containerPort: 9100, protocol: TCP }
+          #
+          # It listens inside the pod only. Its token opens the operator API, which
+          # can change his tools, so callers get the door instead.
+          args: ["serve", "--host", "127.0.0.1", "--port", "3000"]
+          workingDir: /data/desk
           env:
             - { name: AGENT_NAME, value: "Vimes" }
             - { name: AGENT_ID, value: "vimes" }
             - { name: RUST_LOG, value: "ironclaw=info,tower_http=warn" }
             - { name: TZ, value: "America/New_York" }
-            - { name: HARDSTOP_PATH, value: "/data/HARDSTOP-VIMES" }
             - { name: GATEWAY_ENABLED, value: "true" }
-            - { name: GATEWAY_HOST, value: "0.0.0.0" }
+            - { name: GATEWAY_HOST, value: "127.0.0.1" }
             - { name: GATEWAY_PORT, value: "3000" }
             - name: GATEWAY_AUTH_TOKEN
               valueFrom:
@@ -179,8 +182,8 @@ spec:
             - { name: LLM_BACKEND, value: "openai_compatible" }
             - { name: LLM_BASE_URL, value: "http://127.0.0.1:4010/v1" }
             - { name: LLM_MODEL, value: "fleet" }
-            # Not a key: the relay beside him holds the real one.
-            - { name: LLM_API_KEY, value: "held-by-model-relay" }
+            # Not a key: the door beside him holds the real one.
+            - { name: LLM_API_KEY, value: "held-by-the-door" }
             # ── Reborn runtime ──────────────────────────────────────────
             # Home must be writable: Reborn keeps its config, state and
             # first-run marker here, so it sits on the state PVC.
@@ -222,8 +225,7 @@ spec:
             # public roots plus the CNPG CA. rustls-native-certs reads this,
             # and so does every OpenSSL-based tool in the image.
             - { name: SSL_CERT_FILE, value: "/etc/homelab/tls/ca-bundle.crt" }
-            # Same M2M token the agent-bus and A2A callers already present,
-            # so existing callers keep working against the Reborn WebUI.
+            # Only the door uses this, from inside the pod.
             - name: IRONCLAW_REBORN_WEBUI_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -235,24 +237,12 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: { drop: [ALL] }
-          lifecycle:
-            # Switch his tools off before he gets work. A failure here
-            # restarts the container.
-            postStart:
-              exec: { command: [python3, /etc/vimes/limits.py, apply] }
           livenessProbe:
-            httpGet: { path: /api/health, port: gateway }
+            exec: { command: [curl, -fsS, -m, "8", -o, /dev/null, "http://127.0.0.1:3000/api/health"] }
             initialDelaySeconds: 30
             periodSeconds: 30
+            timeoutSeconds: 10
             failureThreshold: 5
-          # Ready means his limits hold and nobody has pulled the stop switch
-          # (the runtime itself ignores HARDSTOP_PATH). Not ready, no work.
-          readinessProbe:
-            exec: { command: [python3, /etc/vimes/limits.py, check] }
-            initialDelaySeconds: 5
-            periodSeconds: 30
-            timeoutSeconds: 15
-            failureThreshold: 1
           resources:
             requests: { cpu: "300m", memory: "1Gi" }
             limits:   { memory: "4Gi" }
@@ -261,10 +251,8 @@ spec:
             - { name: ca-bundle,        mountPath: /etc/homelab/tls, readOnly: true }
             - { name: persona,          mountPath: /etc/ironclaw/persona, readOnly: true }
             - { name: ironclaw-config,  mountPath: /etc/ironclaw/openclaw.json, subPath: openclaw.json, readOnly: true }
-            - { name: graph-vimes,      mountPath: /data/graphs/vimes }
-            - { name: limits,           mountPath: /etc/vimes, readOnly: true }
-            # Not mounted while he runs the desk: Leo's notes and the other
-            # agents' graphs.
+            # Not mounted while he runs the desk: Leo's notes and every graph,
+            # his own included.
       volumes:
         - { name: state,            persistentVolumeClaim: { claimName: vimes-state } }
         - { name: persona,          configMap: { name: vimes-persona } }
@@ -276,7 +264,6 @@ spec:
         # an opaque TLS handshake error.
         - { name: pg-ca,            secret: { secretName: homelab-pg-ca } }
         - { name: ca-bundle,        emptyDir: {} }
-        - { name: graph-vimes,      persistentVolumeClaim: { claimName: vimes-graph } }
-        - { name: limits,           configMap: { name: vimes-limits } }
+        - { name: door,             configMap: { name: vimes-door } }
       imagePullSecrets:
         - { name: forgejo-registry-credentials }

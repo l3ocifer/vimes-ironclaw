@@ -32,6 +32,11 @@ worker_count = 0
 [skills]
 regex_activation_enabled = true
 
+# `serve` starts saved schedules by default. The desk brings him his work, so
+# nothing starts by itself.
+[trigger_poller]
+enabled = false
+
 # Required by the hosted-single-tenant profile — the entrypoint refuses to
 # start without it, and the runtime has no Postgres to reach otherwise. Both
 # env vars are supplied by the Deployment from the vimes-secrets SealedSecret

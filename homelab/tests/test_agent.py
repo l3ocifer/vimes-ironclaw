@@ -1,0 +1,104 @@
+"""Vimes's side of the door. Run with: python3 -m unittest discover homelab/tests"""
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "config"))
+import agent
+
+BATCH = ("Blink moderation batch 2026-12-25T10:52Z, 2 cases.\n"
+         "case=C1 reason=SPAM about=COMMENT advice=TIMEOUT minutes=10 rule=SPAM\n"
+         "case=C2 reason=NONCONSENSUAL_INTIMATE about=USER advice=SEND_TO_PERSON hold=URGENT now=URGENT")
+# What a new IronClaw 1.4.1 offers, in short. It starts with automatic approval on.
+FRESH = {**{name: "always_allow" for name in agent.MUST_SEE}, "github.merge_pull_request": "ask_each_time",
+         "builtin.notification_channels_set": "always_allow"}
+
+
+class Runtime:
+    """The parts of IronClaw's settings API that agent.py uses."""
+
+    def __init__(self, auto=True, tools=FRESH):
+        self.auto, self.tools, self.busy = auto, dict(tools), 0
+
+    def call(self, path, body=None):
+        if body is None:
+            return {"entries": [{"key": "agent.auto_approve_tools", "value": self.auto}, {"key": "ui.theme", "value": 1}] + [
+                {"key": f"tool.{name}", "value": {"state": state}} for name, state in self.tools.items()]}
+        if self.busy:
+            self.busy -= 1
+            raise urllib.error.HTTPError("", 429, "", {}, None)
+        if path == agent.SETTINGS:
+            self.auto = body["enabled"]
+            return None
+        name = path.removeprefix(agent.SETTINGS + "/")
+        if name in agent.FIXED and body["state"] == "disabled":
+            raise urllib.error.HTTPError("", 400, "", {}, None)
+        self.tools[name] = body["state"]
+        return None
+
+
+class AgentTest(unittest.TestCase):
+    def use(self, runtime):
+        for name, stand_in in (("call", runtime.call), ("time", mock.Mock(monotonic=lambda: 0.0))):
+            patch = mock.patch.object(agent, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return runtime
+
+    def test_a_new_runtime_is_refused_until_it_is_settled(self):
+        runtime = self.use(Runtime())
+        found = agent.problems()
+        self.assertIn("automatic approval is not off", found)
+        self.assertIn("builtin.shell is always_allow", found)
+        runtime.busy = 3
+        agent.settle()
+        self.assertEqual(agent.problems(), [])
+        self.assertEqual({name for name, state in runtime.tools.items() if state == "always_allow"}, {
+            "builtin.time", "ironclaw.memory.read", "ironclaw.memory.search", "ironclaw.memory.tree", "ironclaw.memory.write"})
+        self.assertEqual(runtime.tools["builtin.shell"], "disabled")
+
+    def test_any_later_change_is_noticed(self):
+        runtime = self.use(Runtime())
+        agent.settle()
+        runtime.tools["gmail.send"] = "ask_each_time"
+        self.assertEqual(agent.problems(), ["gmail.send is ask_each_time"])
+        agent.settle()
+        runtime.auto = True
+        self.assertEqual(agent.problems(), ["automatic approval is not off"])
+
+    def test_a_list_without_the_known_tools_is_not_trusted(self):
+        self.use(Runtime(auto=False, tools={}))
+        self.assertEqual(agent.problems(), ["the tool list is incomplete"])
+
+    def test_the_model_sees_the_same_five_tools(self):
+        self.assertEqual(agent.TOOLS, {"builtin__time", "ironclaw__memory__read", "ironclaw__memory__search",
+                                       "ironclaw__memory__tree", "ironclaw__memory__write"})
+
+    def test_a_full_batch_fits(self):
+        head, first, second = BATCH.splitlines()
+        self.assertTrue(agent.CODES.fullmatch("\n".join([head] + [second] * 40)))
+        self.assertFalse(agent.CODES.fullmatch("\n".join([head] + [second] * 41)))
+        self.assertFalse(agent.CODES.fullmatch(head))
+
+    def test_only_his_finished_answer_to_this_batch_is_returned(self):
+        sent = []
+        timelines = [{"messages": [{"kind": "user", "status": "finalized", "content": BATCH}]},
+                     {"messages": [{"kind": "assistant", "status": "streaming", "content": "STATUS"}]},
+                     {"messages": [{"kind": "assistant", "status": "finalized", "content": "STATUS: OK"}]}]
+
+        def call(path, body=None):
+            sent.append((path, body))
+            return {"/session": {"session_channel_extension_id": "web-app"}, "/threads": {"thread": {"thread_id": "t1"}},
+                    "/channels/web-app/messages": {"outcome": "submitted"}}.get(path) or timelines.pop(0)
+
+        with mock.patch.object(agent, "call", call), mock.patch.object(agent, "time", mock.Mock(monotonic=lambda: 0)):
+            self.assertEqual(agent.ask(BATCH, 10), "STATUS: OK")
+            with self.assertRaises(TimeoutError):
+                agent.ask(BATCH, 0)
+        self.assertEqual((sent[2][1]["content"], sent[2][1]["thread_id"]), (BATCH, "t1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

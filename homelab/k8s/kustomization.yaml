@@ -11,7 +11,7 @@ resources:
   - pvc.yaml
   - rbac.yaml
   - service.yaml
-  - ingressroute.yaml
+  # ingressroute.yaml stays out while he has this posting: no web page, only the door.
   - deployment.yaml
   - networkpolicy.yaml
 
@@ -36,10 +36,10 @@ configMapGenerator:
     files:
       - config.toml=../config/reborn-config.toml
 
-  - name: vimes-limits
+  - name: vimes-door
     files:
-      - limits.py=../config/limits.py
-      - model_relay.py=../config/model_relay.py
+      - door.py=../config/door.py
+      - agent.py=../config/agent.py
 
 generatorOptions:
   disableNameSuffixHash: true

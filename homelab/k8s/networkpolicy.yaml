@@ -1,7 +1,7 @@
 ---
 # Vimes can reach three things: DNS, his own database, and the model gateway
 # (his key there only opens Leo's own model). No internet, no Kubernetes API,
-# no other agent. Only the moderation desk and Leo's sign-in proxy can reach him.
+# no other agent. Only the moderation desk can reach him.
 #
 # The rules name other pods with matchExpressions on purpose. commonLabels in
 # kustomization.yaml rewrites every matchLabels, which would turn "the model
@@ -20,12 +20,7 @@ spec:
         - podSelector:
             matchExpressions:
               - { key: app.kubernetes.io/name, operator: In, values: [moderation-desk] }
-        - namespaceSelector:
-            matchLabels: { kubernetes.io/metadata.name: ingress-system }
-          podSelector:
-            matchExpressions:
-              - { key: app.kubernetes.io/name, operator: In, values: [traefik] }
-      ports: [{ port: 3000, protocol: TCP }]
+      ports: [{ port: 8080, protocol: TCP }]
   egress:
     - to:
         - namespaceSelector:

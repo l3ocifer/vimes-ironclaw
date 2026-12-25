@@ -9,17 +9,22 @@ Vimes-IronClaw releases.
 - Posted Vimes to the desk that watches Blink's report tool. He gets case
   numbers and short codes, never what anyone wrote, and he only advises. The
   posting is in `config/DUTY.md`.
+- Put him behind one door, `config/door.py`. It takes codes and nothing else,
+  one batch at a time, and only while his limits hold and his stop switch is
+  off. His own server listens inside the pod only: its token opens the operator
+  API, which can change his tools. His web page is off while he has this posting.
 - Turned off automatic approval and every tool except his own memory and the
-  clock. `config/limits.py` applies this on each start and rechecks it every 30
-  seconds; he gets no work while it fails or while his stop switch is on.
+  clock, on each start. The door also strips every other tool from his model
+  requests, because IronClaw offers some that its settings never list, such as
+  `project_create`.
+- Turned off saved schedules, so nothing starts by itself.
+- Moved him to the `fleet` model. The door adds his name, which the gateway
+  requires, and keeps the key.
 - Limited his network to DNS, his database and the model gateway.
 - Gave his container four named values instead of the whole `vimes-secrets`,
-  and no Kubernetes token. Leo's notes and the other agents' graphs are no
-  longer mounted.
+  and no Kubernetes token. Leo's notes and every graph are no longer mounted.
 - Removed `list` on secrets from `vimes-cluster-audit`. It returns values, not
   only names.
-- Moved him to the `fleet` model through `config/model_relay.py`, which adds
-  the matching name the gateway requires.
 - His character now loads. IronClaw 1.4 ignored `IRONCLAW_PERSONA_DIR`.
 
 ### Added

@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""The one way in and out for an agent on the Blink moderation desk.
+
+It runs beside the agent, whose own server listens inside the pod only.
+
+In:  POST /review takes lines of codes and nothing else, and only while his limits
+     hold and his stop switch is off. GET /ready says whether it would.
+Out: his model requests, to the shared `fleet` model only. The gateway wants his
+     name on each one, which his software can't send, so this adds it with his key.
+     It also removes every tool that isn't on his list. That holds whatever his
+     settings say, and for turns he starts himself.
+
+agent.py has what differs between agents. Vimes and Quirm run the same door.py.
+"""
+import http.client
+import json
+import os
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+import agent
+
+MODEL = "fleet"
+CHAT = "/v1/chat/completions"
+MODEL_BODY = 4 * 1024 * 1024
+REVIEW_BODY = 64 * 1024
+# The gateway gives up on this model after 180 seconds.
+MODEL_SECONDS = 190
+REVIEW_SECONDS = 240
+CHECK_EVERY = 30
+
+model_slots = threading.BoundedSemaphore(4)
+one_review = threading.Lock()
+state = ["still starting"]
+left_out = set()
+
+
+def log(message):
+    print("door:", message, file=sys.stderr, flush=True)
+
+
+def problems():
+    """Why he may not work right now. Empty means he may."""
+    try:
+        found = agent.problems()
+    except Exception as error:  # an answer we can't read is never a pass
+        found = [f"no usable answer from the runtime ({type(error).__name__})"]
+    # `touch` on a leftover folder makes no file, so anything there counts as a stop.
+    if os.path.lexists(os.environ["HARDSTOP_PATH"]):
+        found = ["the stop switch is on", *found]
+    return found
+
+
+def watch():
+    while True:
+        try:
+            agent.settle()
+        except Exception as error:
+            log(f"could not apply his limits yet ({type(error).__name__})")
+        found = problems()
+        if found != state:
+            log("; ".join(found) or "his limits hold")
+        state[:] = found
+        time.sleep(5 if found else CHECK_EVERY)
+
+
+def dress(raw):
+    """His model request with his name on it and only his tools in it, or None."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("model") != MODEL:
+        return None
+    body["user"] = os.environ["AGENT_ID"]
+    offered = body.pop("tools", None) or []
+    kept = [tool for tool in offered if tool_name(tool) in agent.TOOLS]
+    new = {str(tool_name(tool)) for tool in offered if tool not in kept} - left_out
+    if new:
+        left_out.update(new)
+        log("tools kept from him: " + ", ".join(sorted(new)))
+    for key in ("functions", "function_call", "tool_choice") + (() if kept else ("parallel_tool_calls",)):
+        body.pop(key, None)
+    if kept:
+        body["tools"] = kept
+    return json.dumps(body).encode()
+
+
+def tool_name(tool):
+    function = tool.get("function") if isinstance(tool, dict) else None
+    return function.get("name") if isinstance(function, dict) else None
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # for a caller that stops sending or reading
+
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refuse(self, status, message):
+        self.close_connection = True
+        self.reply(status, {"error": {"message": message}})
+
+    def body(self, limit):
+        """The whole request body, or None once a refusal has been sent."""
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1 or not lengths[0].isdecimal() or self.headers.get("Transfer-Encoding"):
+            self.refuse(411, "one plain length is required")
+            return None
+        if not 0 < int(lengths[0]) <= limit:
+            self.refuse(413, "wrong size")
+            return None
+        data = self.rfile.read(int(lengths[0]))
+        if len(data) != int(lengths[0]):
+            self.refuse(400, "the request was cut short")
+            return None
+        return data
+
+    def log_message(self, *_):
+        pass  # never log what he is asked or what he says
+
+
+class Model(Handler):
+    """His model requests. Listens inside the pod only."""
+
+    def do_POST(self):
+        if self.path != CHAT:
+            return self.refuse(404, "only chat requests are passed on")
+        raw = self.body(MODEL_BODY)
+        if raw is None:
+            return None
+        body = dress(raw)
+        if body is None:
+            return self.refuse(400, f"only the {MODEL} model is passed on")
+        if not model_slots.acquire(blocking=False):
+            return self.refuse(429, "too many requests at once")
+        try:
+            return self.forward(body)
+        finally:
+            model_slots.release()
+
+    def forward(self, body):
+        target, deadline, started = urlsplit(os.environ["GATEWAY_URL"]), time.monotonic() + MODEL_SECONDS, False
+        upstream = http.client.HTTPConnection(target.hostname, target.port, timeout=MODEL_SECONDS)
+        try:
+            upstream.request("POST", CHAT, body, {
+                "Authorization": "Bearer " + os.environ["LLM_API_KEY"], "Content-Type": "application/json"})
+            link = upstream.sock
+            answer = upstream.getresponse()
+            self.send_response(answer.status)
+            started = True
+            self.send_header("Content-Type", answer.getheader("Content-Type", "application/json"))
+            self.end_headers()  # HTTP/1.0: closing the connection ends the answer
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                link.settimeout(left)
+                chunk = answer.read1(65536)
+                if not chunk:
+                    return
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (OSError, http.client.HTTPException) as error:
+            log(f"model request failed ({type(error).__name__})")
+            if not started:
+                self.refuse(502, "the model gateway did not answer")
+        finally:
+            upstream.close()
+
+
+class Door(Handler):
+    """The desk's way in."""
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.reply(200, {"ok": True})
+        if self.path == "/ready":
+            return self.reply(503 if state else 200, {"problems": list(state)})
+        return self.refuse(404, "not here")
+
+    def do_POST(self):
+        if self.path != "/review":
+            return self.refuse(404, "not here")
+        raw = self.body(REVIEW_BODY)
+        if raw is None:
+            return None
+        text = raw.decode("ascii", "replace")
+        if not agent.CODES.fullmatch(text):
+            return self.refuse(422, "codes only")
+        if not one_review.acquire(blocking=False):
+            return self.refuse(409, "busy with another batch")
+        try:
+            found = problems()
+            if found:
+                log("turned a batch away: " + "; ".join(found))
+                return self.refuse(503, "; ".join(found))
+            return self.reply(200, {"answer": agent.ask(text, time.monotonic() + REVIEW_SECONDS)})
+        except ConnectionError:
+            return None  # the desk went away
+        except Exception as error:
+            log(f"no answer from him ({type(error).__name__})")
+            return self.refuse(502, "no answer from him")
+        finally:
+            one_review.release()
+
+
+def main():
+    # A stray newline would otherwise land in an error message, key and all.
+    for name in ("LLM_API_KEY", "RUNTIME_TOKEN"):
+        if not re.fullmatch(r"[\x21-\x7e]+", os.environ[name]):
+            sys.exit(f"door: {name} is not a usable key")
+    inside = ThreadingHTTPServer(("127.0.0.1", 4010), Model)
+    for work in (inside.serve_forever, watch):
+        threading.Thread(target=work, daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", 8080), Door).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

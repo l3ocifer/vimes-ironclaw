@@ -19,13 +19,26 @@ These did nothing, and one looked like a safety control:
 
 | Old setting | What works |
 |---|---|
-| `ALLOW_LOCAL_TOOLS`, `AGENT_AUTO_APPROVE_TOOLS` | The tool settings in his database. Automatic approval starts **on**. See `config/limits.py`. |
+| `ALLOW_LOCAL_TOOLS`, `AGENT_AUTO_APPROVE_TOOLS` | The tool settings in his database. Automatic approval starts **on**. See `config/agent.py`. |
 | `IRONCLAW_PERSONA_DIR` | `<reborn home>/<profile>/system/prompts/default-system.md` |
-| `HARDSTOP_PATH` | Still ignored by the runtime. The readiness check enforces it: no new work arrives, but a turn in progress finishes. |
+| `HARDSTOP_PATH` | Still ignored by the runtime. `config/door.py` checks it on every batch: no new work gets in, but a turn in progress finishes. Set it with `kubectl -n agents-shared exec deploy/vimes -c ironclaw -- touch /data/HARDSTOP-VIMES`. |
 | `LLM_MODEL` | `model` in `reborn-config.toml` wins. |
 
 Recheck this table on every release. Run `python3 -m unittest discover homelab/tests`
-after changing the relay or the limits.
+after changing the door. After an upgrade, also read the door's log on a test copy: it
+names each tool that IronClaw offered and the door kept back.
+
+## Undoing the Blink posting
+
+Scale to 0 first. Reverting the manifests does not undo two changes on his disk and in
+his database:
+
+- His old system prompt is saved as `before-desk.md` beside `default-system.md`. Copy it back.
+- Automatic approval and his tool settings live in `ironclaw_vimes`. Restore the copy
+  made before his first start, or change them in his settings page.
+
+What the door does not cover: his process still holds his own database login, which can
+also read and write the shared fleet events. None of his tools can reach it.
 
 ## Active patches
 
