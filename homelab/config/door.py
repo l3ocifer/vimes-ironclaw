@@ -288,6 +288,8 @@ class Model(Handler):
             upstream.connect()
             link = upstream.sock
             self.review.add(link)
+            if stopped := self.review.problem():  # the switch may have been set while connecting
+                raise ValueError(stopped)
             # A socket timeout alone can be extended by a byte at a time, even in the headers.
             timer = threading.Timer(time_left(deadline), interrupt, args=(link,))
             timer.daemon = True

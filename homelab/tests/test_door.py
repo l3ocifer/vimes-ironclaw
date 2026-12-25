@@ -384,6 +384,20 @@ class DoorTest(unittest.TestCase):
         self.gateway.parts = [b": ping\r\n\r\n", ONE.replace(b"\n", b"\r\n"), END]
         self.assertEqual(self.ask_model(stream=True).read(), b"".join(self.gateway.parts))
 
+    def test_the_stop_switch_is_rechecked_once_connected(self):
+        connect = http.client.HTTPConnection.connect
+
+        def slow(link):
+            connect(link)
+            if link.port == self.gateway.server_port:
+                self.stop.touch()
+        answers = []
+        with mock.patch.object(http.client.HTTPConnection, "connect", slow), \
+                mock.patch.object(agent, "ask", lambda *_: answers.append(self.ask_model().status) or "STATUS: OK"), \
+                mock.patch.object(door.Review, "guard", lambda _: None):
+            self.assertEqual(self.review()[0], 503)
+        self.assertEqual((answers, self.gateway.seen), ([502], []))
+
     def test_the_stop_switch_is_rechecked_before_forwarding(self):
         def read(handler, limit):
             raw = door.Handler.body(handler, limit)
