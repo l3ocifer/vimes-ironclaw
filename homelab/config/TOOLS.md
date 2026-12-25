@@ -71,10 +71,10 @@ Internal-facing only.
 
 ServiceAccount `vimes-ops` in `agents-shared`. Cluster-wide
 **read-only audit** via ClusterRole `vimes-cluster-audit`. See
-`k8s/rbac.yaml` for the full grant — secrets are listable (names
-only) but not gettable (no values). Vimes correlates names against
-SealedSecret manifests in `l3ocifer/homelab` for what the values
-*should* be.
+`k8s/rbac.yaml` for the full grant. It has no rule for secrets, because
+Kubernetes returns the values with any `list`. Vimes takes secret names
+from the manifests in `leo/homelab`. While he runs the moderation desk
+his pod carries no Kubernetes token.
 
 ## Findings layout (in `vimes-graph`)
 

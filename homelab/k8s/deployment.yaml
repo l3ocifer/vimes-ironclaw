@@ -24,6 +24,8 @@ spec:
         app.kubernetes.io/component: agent
     spec:
       serviceAccountName: vimes-ops
+      # The moderation desk needs nothing from Kubernetes.
+      automountServiceAccountToken: false
       restartPolicy: Always
       affinity:
         nodeAffinity:
@@ -68,10 +70,18 @@ spec:
           command:
             - sh
             - -c
-            - mkdir -p /data/reborn && cp /etc/ironclaw/reborn/config.toml /data/reborn/config.toml
+            - |
+              set -e
+              mkdir -p /data/reborn/hosted-single-tenant/system/prompts
+              cp /etc/ironclaw/reborn/config.toml /data/reborn/config.toml
+              # The runtime reads his character from this one file and
+              # ignores IRONCLAW_PERSONA_DIR.
+              cat /etc/ironclaw/persona/SOUL.md /etc/ironclaw/persona/DUTY.md \
+                > /data/reborn/hosted-single-tenant/system/prompts/default-system.md
           volumeMounts:
             - { name: state, mountPath: /data }
             - { name: reborn-config, mountPath: /etc/ironclaw/reborn, readOnly: true }
+            - { name: persona, mountPath: /etc/ironclaw/persona, readOnly: true }
         # Reborn's Postgres client trusts whatever rustls-native-certs finds,
         # which is the SSL_CERT_FILE/SSL_CERT_DIR pair or the system default.
         # There is no CA-file knob on the connection, so the only way to trust
@@ -99,6 +109,33 @@ spec:
           volumeMounts:
             - { name: pg-ca,     mountPath: /etc/homelab/pg-ca, readOnly: true }
             - { name: ca-bundle, mountPath: /etc/homelab/tls }
+        # Adds his name to his model requests, which the shared `fleet` model
+        # requires and IronClaw cannot send. Runs beside him for the pod's life
+        # and keeps the model key out of his own container.
+        - name: model-relay
+          image: git.leopaska.xyz/leo/vimes-ironclaw:homelab
+          imagePullPolicy: Always
+          restartPolicy: Always
+          command: [python3, /etc/vimes/model_relay.py]
+          env:
+            - { name: AGENT_ID, value: "vimes" }
+            - { name: GATEWAY_URL, value: "http://litellm.inference.svc.cluster.local:4000" }
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: vimes-secrets
+                  key: LITELLM_API_KEY
+          securityContext:
+            runAsUser: 1000
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: "10m", memory: "32Mi" }
+            limits:   { memory: "128Mi" }
+          volumeMounts:
+            - { name: limits, mountPath: /etc/vimes, readOnly: true }
       containers:
         - name: ironclaw
           image: git.leopaska.xyz/leo/vimes-ironclaw:homelab
@@ -140,14 +177,10 @@ spec:
                   key: A2A_BEARER_TOKEN
             - { name: CLI_ENABLED, value: "false" }
             - { name: LLM_BACKEND, value: "openai_compatible" }
-            - { name: LLM_BASE_URL, value: "http://litellm.inference.svc.cluster.local:4000/v1" }
-            - { name: LLM_MODEL, value: "agent-fast" }
-            - name: LLM_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: vimes-secrets
-                  key: LITELLM_API_KEY
-            - { name: IRONCLAW_PERSONA_DIR, value: "/etc/ironclaw/persona" }
+            - { name: LLM_BASE_URL, value: "http://127.0.0.1:4010/v1" }
+            - { name: LLM_MODEL, value: "fleet" }
+            # Not a key: the relay beside him holds the real one.
+            - { name: LLM_API_KEY, value: "held-by-model-relay" }
             # ── Reborn runtime ──────────────────────────────────────────
             # Home must be writable: Reborn keeps its config, state and
             # first-run marker here, so it sits on the state PVC.
@@ -197,24 +230,29 @@ spec:
                   name: vimes-secrets
                   key: A2A_BEARER_TOKEN
             - { name: IRONCLAW_REBORN_WEBUI_USER_ID, value: "vimes" }
-            # Mission deliverables are real files on the RWX graph, not the
-            # Postgres-backed `memory_write` workspace. Enable the local
-            # filesystem/shell tools (write_file, shell) and auto-approve them
-            # so unattended mission turns can persist `world/<file>.md` without
-            # an interactive approver wedging the turn.
-            - { name: ALLOW_LOCAL_TOOLS, value: "true" }
-            - { name: AGENT_AUTO_APPROVE_TOOLS, value: "true" }
-          envFrom:
-            - secretRef: { name: vimes-secrets }
+            # Only the values named above. He used to get the whole secret,
+            # which also holds chat, phone-message and fleet database keys.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          lifecycle:
+            # Switch his tools off before he gets work. A failure here
+            # restarts the container.
+            postStart:
+              exec: { command: [python3, /etc/vimes/limits.py, apply] }
           livenessProbe:
             httpGet: { path: /api/health, port: gateway }
             initialDelaySeconds: 30
             periodSeconds: 30
             failureThreshold: 5
+          # Ready means his limits hold and nobody has pulled the stop switch
+          # (the runtime itself ignores HARDSTOP_PATH). Not ready, no work.
           readinessProbe:
-            httpGet: { path: /api/health, port: gateway }
+            exec: { command: [python3, /etc/vimes/limits.py, check] }
             initialDelaySeconds: 5
-            periodSeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 1
           resources:
             requests: { cpu: "300m", memory: "1Gi" }
             limits:   { memory: "4Gi" }
@@ -224,15 +262,9 @@ spec:
             - { name: persona,          mountPath: /etc/ironclaw/persona, readOnly: true }
             - { name: ironclaw-config,  mountPath: /etc/ironclaw/openclaw.json, subPath: openclaw.json, readOnly: true }
             - { name: graph-vimes,      mountPath: /data/graphs/vimes }
-            - { name: graph-frick,      mountPath: /data/graphs/frick,    readOnly: true }
-            - { name: graph-frack,      mountPath: /data/graphs/frack,    readOnly: true }
-            - { name: graph-sancho,     mountPath: /data/graphs/sancho,   readOnly: true }
-            - { name: graph-vetinari,   mountPath: /data/graphs/vetinari, readOnly: true }
-            - { name: graph-quirm,      mountPath: /data/graphs/quirm,    readOnly: true }
-            - { name: graph-puck,       mountPath: /data/graphs/puck,     readOnly: true }
-            - { name: graph-leo,        mountPath: /data/graphs/leo }
-              # Restricted writes per HANDOFF.md §4 — runtime-enforced.
-              # Vimes writes only audit findings + locked-tower flags.
+            - { name: limits,           mountPath: /etc/vimes, readOnly: true }
+            # Not mounted while he runs the desk: Leo's notes and the other
+            # agents' graphs.
       volumes:
         - { name: state,            persistentVolumeClaim: { claimName: vimes-state } }
         - { name: persona,          configMap: { name: vimes-persona } }
@@ -245,12 +277,6 @@ spec:
         - { name: pg-ca,            secret: { secretName: homelab-pg-ca } }
         - { name: ca-bundle,        emptyDir: {} }
         - { name: graph-vimes,      persistentVolumeClaim: { claimName: vimes-graph } }
-        - { name: graph-frick,      persistentVolumeClaim: { claimName: frick-graph } }
-        - { name: graph-frack,      persistentVolumeClaim: { claimName: frack-graph } }
-        - { name: graph-sancho,     persistentVolumeClaim: { claimName: sancho-graph } }
-        - { name: graph-vetinari,   persistentVolumeClaim: { claimName: vetinari-graph } }
-        - { name: graph-quirm,      persistentVolumeClaim: { claimName: quirm-graph } }
-        - { name: graph-puck,       persistentVolumeClaim: { claimName: puck-graph } }
-        - { name: graph-leo,        persistentVolumeClaim: { claimName: leo-graph } }
+        - { name: limits,           configMap: { name: vimes-limits } }
       imagePullSecrets:
         - { name: forgejo-registry-credentials }

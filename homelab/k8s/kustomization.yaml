@@ -13,11 +13,13 @@ resources:
   - service.yaml
   - ingressroute.yaml
   - deployment.yaml
+  - networkpolicy.yaml
 
 configMapGenerator:
   - name: vimes-persona
     files:
       - SOUL.md=../config/SOUL.md
+      - DUTY.md=../config/DUTY.md
       - TOOLS.md=../config/TOOLS.md
       - AGENTS.md=../shared/openclaw-configs/shared/AGENTS.md
       - HANDOFF.md=../shared/openclaw-configs/shared/HANDOFF.md
@@ -33,6 +35,11 @@ configMapGenerator:
   - name: vimes-reborn-config
     files:
       - config.toml=../config/reborn-config.toml
+
+  - name: vimes-limits
+    files:
+      - limits.py=../config/limits.py
+      - model_relay.py=../config/model_relay.py
 
 generatorOptions:
   disableNameSuffixHash: true

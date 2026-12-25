@@ -1,0 +1,51 @@
+---
+# Vimes can reach three things: DNS, his own database, and the model gateway
+# (his key there only opens Leo's own model). No internet, no Kubernetes API,
+# no other agent. Only the moderation desk and Leo's sign-in proxy can reach him.
+#
+# The rules name other pods with matchExpressions on purpose. commonLabels in
+# kustomization.yaml rewrites every matchLabels, which would turn "the model
+# gateway" into "a model gateway labelled vimes" and cut him off from everything.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vimes
+  namespace: agents-shared
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: vimes, app.kubernetes.io/component: agent }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/name, operator: In, values: [moderation-desk] }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-system }
+          podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/name, operator: In, values: [traefik] }
+      ports: [{ port: 3000, protocol: TCP }]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchExpressions:
+              - { key: k8s-app, operator: In, values: [kube-dns] }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: databases }
+          podSelector:
+            matchExpressions:
+              - { key: cnpg.io/cluster, operator: In, values: [homelab-pg] }
+      ports: [{ port: 5432, protocol: TCP }]
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: inference }
+          podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/instance, operator: In, values: [litellm] }
+              - { key: app.kubernetes.io/name, operator: In, values: [litellm] }
+      ports: [{ port: 4000, protocol: TCP }]

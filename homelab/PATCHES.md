@@ -13,6 +13,20 @@ Port local runtime patches explicitly before introducing any. Verify the worker-
 and the operator's config on an isolated database copy before reactivation. Keep the
 Deployment at zero on rollback. Never downgrade a database by reverting the binary.
 
+## Settings IronClaw 1.4.1 ignores
+
+These did nothing, and one looked like a safety control:
+
+| Old setting | What works |
+|---|---|
+| `ALLOW_LOCAL_TOOLS`, `AGENT_AUTO_APPROVE_TOOLS` | The tool settings in his database. Automatic approval starts **on**. See `config/limits.py`. |
+| `IRONCLAW_PERSONA_DIR` | `<reborn home>/<profile>/system/prompts/default-system.md` |
+| `HARDSTOP_PATH` | Still ignored by the runtime. The readiness check enforces it: no new work arrives, but a turn in progress finishes. |
+| `LLM_MODEL` | `model` in `reborn-config.toml` wins. |
+
+Recheck this table on every release. Run `python3 -m unittest discover homelab/tests`
+after changing the relay or the limits.
+
 ## Active patches
 
 None. The one former patch was retired by the 2026-07-26 Reborn adoption

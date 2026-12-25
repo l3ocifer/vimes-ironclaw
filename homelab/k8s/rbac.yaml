@@ -38,10 +38,12 @@ roleRef:
   name: vimes-self
 
 ---
-# Cluster-wide read-only audit access. Vimes watches everything,
-# touches nothing. He sees secrets *metadata* (names, mount points),
-# never values — he cross-references with SealedSecret manifests in
-# git for what the values are *supposed* to be.
+# Cluster-wide read-only audit access, for when his audit job resumes. While he
+# runs the moderation desk his pod carries no Kubernetes token (see
+# deployment.yaml), so nothing uses this.
+#
+# No rule for secrets: Kubernetes has no names-only grant. `list` returns the
+# values too. Audit secret names from the SopsSecret manifests in git.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -52,9 +54,6 @@ rules:
                 "events", "configmaps", "serviceaccounts",
                 "persistentvolumeclaims", "persistentvolumes", "endpoints"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["list"]   # names only — no `get` (no values)
   - apiGroups: ["apps"]
     resources: ["deployments", "replicasets", "statefulsets",
                 "daemonsets"]

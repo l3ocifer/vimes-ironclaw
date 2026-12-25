@@ -4,6 +4,24 @@ Vimes-IronClaw releases.
 
 ## Unreleased
 
+### Blink moderation desk (2026-12-25)
+
+- Posted Vimes to the desk that watches Blink's report tool. He gets case
+  numbers and short codes, never what anyone wrote, and he only advises. The
+  posting is in `config/DUTY.md`.
+- Turned off automatic approval and every tool except his own memory and the
+  clock. `config/limits.py` applies this on each start and rechecks it every 30
+  seconds; he gets no work while it fails or while his stop switch is on.
+- Limited his network to DNS, his database and the model gateway.
+- Gave his container four named values instead of the whole `vimes-secrets`,
+  and no Kubernetes token. Leo's notes and the other agents' graphs are no
+  longer mounted.
+- Removed `list` on secrets from `vimes-cluster-audit`. It returns values, not
+  only names.
+- Moved him to the `fleet` model through `config/model_relay.py`, which adds
+  the matching name the gateway requires.
+- His character now loads. IronClaw 1.4 ignored `IRONCLAW_PERSONA_DIR`.
+
 ### Added
 
 - Initial homelab/ overlay scaffolding (mirrors frick-ironclaw layout
