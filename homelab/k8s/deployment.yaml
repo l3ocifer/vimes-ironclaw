@@ -66,8 +66,10 @@ spec:
               # The runtime reads his character from this one file and
               # ignores IRONCLAW_PERSONA_DIR. Keep the text from before this
               # posting, so it can be put back.
-              [ ! -f "$prompts/default-system.md" ] || [ -e "$prompts/before-desk.md" ] \
-                || cp "$prompts/default-system.md" "$prompts/before-desk.md"
+              if [ -f "$prompts/default-system.md" ] && [ ! -e "$prompts/before-desk.md" ]; then
+                cp "$prompts/default-system.md" "$prompts/before-desk.part"
+                mv "$prompts/before-desk.part" "$prompts/before-desk.md"
+              fi
               cat /etc/ironclaw/persona/SOUL.md /etc/ironclaw/persona/DUTY.md \
                 > "$prompts/default-system.md"
           volumeMounts:

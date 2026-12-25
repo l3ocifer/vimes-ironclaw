@@ -36,8 +36,14 @@ FIXED = frozenset({
 MUST_SEE = ALLOWED | {"builtin.shell", "builtin.http", "builtin.read_file"}
 # What the desk may send: a heading, then up to 40 lines of codes.
 CODES = re.compile(
-    r"Blink moderation batch [0-9TZ:-]{17,20}, [0-9]{1,2} cases\."
-    r"(\ncase=C[0-9]{1,2}( (reason|about|advice|minutes|rule|hold|now)=[A-Z0-9_]{1,24}){1,7}){1,40}\n?", re.ASCII)
+    r"Blink moderation batch [0-9TZ:-]{17,20}, ([0-9]{1,2}) cases\."
+    r"(\ncase=C[0-9]{1,2} reason=[A-Z_]{1,24} about=[A-Z_]{1,24} advice=[A-Z_]{1,24}( minutes=[0-9]{1,4})?"
+    r"( rule=[A-Z_]{1,24})?( hold=[A-Z_]{1,24})?( now=[A-Z_]{1,24})?){1,40}", re.ASCII)
+
+
+def fits(text):
+    found = CODES.fullmatch(text)
+    return bool(found) and int(found[1]) == text.count("\n")
 
 
 def call(path, body=None):

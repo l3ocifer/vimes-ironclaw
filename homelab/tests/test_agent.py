@@ -78,9 +78,12 @@ class AgentTest(unittest.TestCase):
 
     def test_a_full_batch_fits(self):
         head, first, second = BATCH.splitlines()
-        self.assertTrue(agent.CODES.fullmatch("\n".join([head] + [second] * 40)))
-        self.assertFalse(agent.CODES.fullmatch("\n".join([head] + [second] * 41)))
-        self.assertFalse(agent.CODES.fullmatch(head))
+        batch = lambda rows, said: "\n".join([head.replace("2 cases", f"{said} cases"), *rows])
+        self.assertTrue(agent.fits(BATCH))
+        self.assertTrue(agent.fits(batch([second] * 40, 40)))
+        for wrong in (batch([second] * 41, 41), batch([second], 2), batch([], 0), batch([first + " reason=HATE"], 1),
+                      batch([first.replace(" advice=TIMEOUT", "")], 1), batch(["case=C1"], 1)):
+            self.assertFalse(agent.fits(wrong), wrong)
 
     def test_only_his_finished_answer_to_this_batch_is_returned(self):
         sent = []

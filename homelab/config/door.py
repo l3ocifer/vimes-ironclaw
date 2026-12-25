@@ -5,10 +5,11 @@ It runs beside the agent, whose own server listens inside the pod only.
 
 In:  POST /review takes lines of codes and nothing else, and only while his limits
      hold and his stop switch is off. GET /ready says whether it would.
-Out: his model requests, to the shared `fleet` model only. The gateway wants his
-     name on each one, which his software can't send, so this adds it with his key.
-     It also removes every tool that isn't on his list. That holds whatever his
-     settings say, and for turns he starts himself.
+Out: his model requests, to the shared `fleet` model only, and only while a review is
+     open, so old or scheduled work can't start by itself. The gateway wants his name
+     on each one, which his software can't send, so this adds it with his key. Tools
+     that aren't on his list are removed from each request, and a reply that calls one
+     anyway never reaches him. That holds whatever his settings say.
 
 agent.py has what differs between agents. Vimes and Quirm run the same door.py.
 """
@@ -27,7 +28,8 @@ import agent
 MODEL = "fleet"
 CHAT = "/v1/chat/completions"
 MODEL_BODY = 4 * 1024 * 1024
-REVIEW_BODY = 64 * 1024
+MODEL_LINE = 1024 * 1024
+REVIEW_BODY = 96 * 1024
 # The gateway gives up on this model after 180 seconds.
 MODEL_SECONDS = 190
 REVIEW_SECONDS = 240
@@ -36,11 +38,18 @@ CHECK_EVERY = 30
 model_slots = threading.BoundedSemaphore(4)
 one_review = threading.Lock()
 state = ["still starting"]
-left_out = set()
+noted = set()
 
 
 def log(message):
     print("door:", message, file=sys.stderr, flush=True)
+
+
+def note(message):
+    """Log something that may repeat, once."""
+    if message not in noted:
+        noted.add(message)
+        log(message)
 
 
 def problems():
@@ -78,11 +87,11 @@ def dress(raw):
         return None
     body["user"] = os.environ["AGENT_ID"]
     offered = body.pop("tools", None) or []
+    if not isinstance(offered, list):
+        return None
     kept = [tool for tool in offered if tool_name(tool) in agent.TOOLS]
-    new = {str(tool_name(tool)) for tool in offered if tool not in kept} - left_out
-    if new:
-        left_out.update(new)
-        log("tools kept from him: " + ", ".join(sorted(new)))
+    for name in sorted({str(tool_name(tool)) for tool in offered if tool not in kept}):
+        note(f"kept a tool from him: {name}")
     for key in ("functions", "function_call", "tool_choice") + (() if kept else ("parallel_tool_calls",)):
         body.pop(key, None)
     if kept:
@@ -93,6 +102,20 @@ def dress(raw):
 def tool_name(tool):
     function = tool.get("function") if isinstance(tool, dict) else None
     return function.get("name") if isinstance(function, dict) else None
+
+
+def calls_only_his_tools(raw):
+    """Whether a reply, or one piece of a streamed reply, can be passed to him."""
+    try:
+        for choice in json.loads(raw).get("choices") or []:
+            for part in (choice.get("message") or {}, choice.get("delta") or {}):
+                # In a stream only the first piece of a call has the name.
+                names = {call["function"].get("name") for call in part.get("tool_calls") or []}
+                if part.get("function_call") or names - agent.TOOLS - {None, ""}:
+                    return False
+        return True
+    except (ValueError, AttributeError, KeyError, TypeError):
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -135,6 +158,9 @@ class Model(Handler):
     def do_POST(self):
         if self.path != CHAT:
             return self.refuse(404, "only chat requests are passed on")
+        if not one_review.locked():
+            note("refused a model request while no review was open")
+            return self.refuse(403, "no review is open")
         raw = self.body(MODEL_BODY)
         if raw is None:
             return None
@@ -156,26 +182,52 @@ class Model(Handler):
                 "Authorization": "Bearer " + os.environ["LLM_API_KEY"], "Content-Type": "application/json"})
             link = upstream.sock
             answer = upstream.getresponse()
-            self.send_response(answer.status)
-            started = True
-            self.send_header("Content-Type", answer.getheader("Content-Type", "application/json"))
-            self.end_headers()  # HTTP/1.0: closing the connection ends the answer
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError
-                link.settimeout(left)
-                chunk = answer.read1(65536)
-                if not chunk:
-                    return
-                self.wfile.write(chunk)
+            kind = answer.getheader("Content-Type", "application/json")
+            for piece in self.pieces(answer, link, deadline, kind.startswith("text/event-stream")):
+                if not started:
+                    started = True
+                    self.send_response(answer.status)
+                    self.send_header("Content-Type", kind)
+                    self.end_headers()  # HTTP/1.0: closing the connection ends the answer
+                self.wfile.write(piece)
                 self.wfile.flush()
-        except (OSError, http.client.HTTPException) as error:
+        except (OSError, http.client.HTTPException, ValueError) as error:
             log(f"model request failed ({type(error).__name__})")
             if not started:
-                self.refuse(502, "the model gateway did not answer")
+                self.refuse(502, "no usable answer from the model gateway")
         finally:
             upstream.close()
+
+    def pieces(self, answer, link, deadline, streamed):
+        """The reply, checked before each piece is passed on. A bad piece ends it."""
+        whole = b""
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            link.settimeout(left)
+            piece = answer.readline(MODEL_LINE) if streamed else answer.read1(65536)
+            if not piece:
+                break
+            if not streamed:
+                whole += piece
+                if len(whole) > MODEL_BODY:
+                    raise ValueError
+                continue
+            data = piece[5:].strip() if piece.startswith(b"data:") else b""
+            if len(piece) == MODEL_LINE or data not in (b"", b"[DONE]") and not self.passes(data):
+                raise ValueError
+            yield piece
+        if not streamed:
+            if answer.status == 200 and not self.passes(whole):
+                raise ValueError
+            yield whole
+
+    def passes(self, raw):
+        fine = calls_only_his_tools(raw)
+        if not fine:
+            log("held back a reply that called a tool he doesn't have")
+        return fine
 
 
 class Door(Handler):
@@ -195,7 +247,7 @@ class Door(Handler):
         if raw is None:
             return None
         text = raw.decode("ascii", "replace")
-        if not agent.CODES.fullmatch(text):
+        if not agent.fits(text):
             return self.refuse(422, "codes only")
         if not one_review.acquire(blocking=False):
             return self.refuse(409, "busy with another batch")

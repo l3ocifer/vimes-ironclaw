@@ -23,16 +23,24 @@ def tool(name):
     return {"type": "function", "function": {"name": name, "parameters": {}}}
 
 
+def piece(*names, text="hm"):
+    calls = [{"index": 0, "function": {"name": name, "arguments": "{}"}} for name in names]
+    return b"data: " + json.dumps({"choices": [{"delta": {"content": text, "tool_calls": calls}}]}).encode() + b"\n\n"
+
+
+ONE, TWO, END = piece(text="one"), piece(text="two"), b"data: [DONE]\n\n"
+
+
 class Gateway(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.seen.append((self.path, dict(self.headers), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
         self.send_response(self.server.status)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", self.server.kind)
         self.end_headers()
-        self.wfile.write(b"data: one\n\n")
-        self.wfile.flush()
-        self.server.go_on.wait(5)
-        self.wfile.write(b"data: two\n\n")
+        for part in self.server.parts:
+            self.wfile.write(part)
+            self.wfile.flush()
+            self.server.go_on.wait(5)
 
     def log_message(self, *_):
         pass
@@ -45,6 +53,7 @@ class DoorTest(unittest.TestCase):
         self.stop = Path(folder.name, "HARDSTOP")
         self.gateway, self.model, self.door = (self.serve(kind) for kind in (Gateway, door.Model, door.Door))
         self.gateway.seen, self.gateway.status, self.gateway.go_on = [], 200, threading.Event()
+        self.gateway.kind, self.gateway.parts = "text/event-stream", [ONE, TWO, END]
         self.gateway.go_on.set()
         self.found, self.asked, self.logged = [], [], []
         for patch in (
@@ -53,7 +62,7 @@ class DoorTest(unittest.TestCase):
             mock.patch.object(agent, "problems", lambda: list(self.found)),
             mock.patch.object(agent, "ask", lambda text, _: self.asked.append(text) or "STATUS: OK"),
             mock.patch.object(door, "log", self.logged.append),
-            mock.patch.object(door, "left_out", set()),
+            mock.patch.object(door, "noted", set()),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -128,10 +137,37 @@ class DoorTest(unittest.TestCase):
     # --- his model requests going out
 
     def ask_model(self, path=door.CHAT, **body):
+        """A request made while a review is open."""
+        if door.one_review.acquire(blocking=False):
+            self.addCleanup(door.one_review.release)
         return self.send(self.model, path, json.dumps({"model": "fleet", "messages": [], **body}))
 
+    def test_nothing_can_start_by_itself(self):
+        self.assertEqual(self.send(self.model, door.CHAT, '{"model": "fleet"}').status, 403)
+        self.assertEqual(self.gateway.seen, [])
+        during = lambda text, _: self.send(self.model, door.CHAT, '{"model": "fleet"}').status
+        with mock.patch.object(agent, "ask", during):
+            self.assertEqual(self.review(), (200, {"answer": 200}))
+        self.assertEqual(self.send(self.model, door.CHAT, '{"model": "fleet"}').status, 403)
+
+    def test_a_reply_that_calls_another_tool_never_reaches_him(self):
+        mine = sorted(agent.TOOLS)[0]
+        self.gateway.parts = [piece(mine), piece(None), END]
+        self.assertEqual(self.ask_model(stream=True).read(), b"".join(self.gateway.parts))
+        for bad in (piece("builtin__project_create"), piece(mine, "terminal"), piece(mine[:3]), b"data: not json\n\n",
+                    b'data: {"choices": [{"delta": {"function_call": {"name": "terminal"}}}]}\n\n'):
+            self.gateway.parts = [ONE, bad, TWO, END]
+            self.assertEqual(self.ask_model(stream=True).read(), ONE, bad)
+            self.gateway.parts = [bad, END]
+            self.assertEqual(self.ask_model(stream=True).status, 502, bad)
+        self.gateway.kind = "application/json"
+        for name, status in (mine, 200), ("terminal", 502):
+            whole = {"choices": [{"message": {"content": "", "tool_calls": [{"function": {"name": name}}]}}]}
+            self.gateway.parts = [json.dumps(whole).encode()]
+            self.assertEqual(self.ask_model().status, status)
+
     def test_his_name_and_key_are_added(self):
-        self.assertEqual(self.ask_model(user="leo", stream=True).read(), b"data: one\n\ndata: two\n\n")
+        self.assertEqual(self.ask_model(user="leo", stream=True).read(), ONE + TWO + END)
         [(path, headers, body)] = self.gateway.seen
         self.assertEqual((path, headers["Authorization"]), ("/v1/chat/completions", "Bearer real-key"))
         self.assertEqual(body, {"model": "fleet", "messages": [], "stream": True, "user": "someone"})
@@ -146,14 +182,14 @@ class DoorTest(unittest.TestCase):
         self.assertEqual({"functions", "function_call", "tool_choice"} & body.keys(), set())
         self.ask_model(tools=[tool("terminal")], parallel_tool_calls=True).read()
         self.assertEqual({"tools", "parallel_tool_calls"} & self.gateway.seen[1][2].keys(), set())
-        self.assertEqual(len(self.logged), 1, "the same tools were logged twice")
+        self.assertEqual(self.logged.count("kept a tool from him: terminal"), 1)
 
     def test_words_arrive_as_they_are_written(self):
         self.gateway.go_on.clear()
         answer = self.ask_model(stream=True)
-        self.assertEqual(answer.read1(100), b"data: one\n\n")
+        self.assertEqual(answer.readline(), ONE[:-1])
         self.gateway.go_on.set()
-        self.assertEqual(answer.read(), b"data: two\n\n")
+        self.assertEqual(answer.read(), b"\n" + TWO + END)
 
     def test_refusals_are_passed_on(self):
         self.gateway.status = 429
@@ -162,18 +198,23 @@ class DoorTest(unittest.TestCase):
     def test_no_other_model_or_address(self):
         self.assertEqual(self.ask_model(model="claude-opus-max").status, 400)
         self.assertEqual(self.ask_model(path="/v1/embeddings").status, 404)
-        for body in ("[]", "not json", "{}"):
+        for body in ("[]", "not json", "{}", '{"model": "fleet", "tools": 5}'):
             self.assertEqual(self.send(self.model, door.CHAT, body).status, 400, body)
         self.assertEqual(self.gateway.seen, [])
 
     def test_a_silent_gateway_is_an_error_and_not_a_wait(self):
         with mock.patch.dict(os.environ, GATEWAY_URL="http://127.0.0.1:1"):
             self.assertEqual(self.ask_model().status, 502)
+        self.gateway.parts, limit = [], mock.patch.object(door, "MODEL_SECONDS", 0.2)
+        with limit, mock.patch.object(Gateway, "do_POST", lambda _: self.gateway.go_on.wait(1) and door.time.sleep(0.6)):
+            self.assertEqual(self.ask_model().status, 502)
+        self.gateway.parts = [ONE, END]
         self.assertEqual(self.ask_model().status, 200)
 
     # --- both ways
 
     def test_unclear_or_cut_off_requests_are_refused(self):
+        self.ask_model(path="/")  # opens a review
         for server, path in ((self.door, "/review"), (self.model, door.CHAT)):
             for headers, status in ((b"", 411), (b"Content-Length: 5\r\nContent-Length: 6\r\n", 411),
                                     (b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", 411),
