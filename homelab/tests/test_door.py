@@ -9,11 +9,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import weakref
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 CONFIG = Path(__file__).parents[1] / "config"
@@ -84,6 +86,7 @@ class DoorTest(unittest.TestCase):
             mock.patch.object(door, "log", self.logged.append),
             mock.patch.object(door, "noted", set()),
             mock.patch.object(door, "state", []),
+            mock.patch.object(door, "current", SimpleNamespace(review=None, stray=float("-inf"))),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -156,12 +159,14 @@ class DoorTest(unittest.TestCase):
             self.assertEqual(self.review()[0], 409)
         self.assertEqual(self.review()[0], 200)
 
-    def test_a_failed_turn_frees_the_door(self):
-        for kind in (TimeoutError, ConnectionError):
-            with self.subTest(kind=kind), mock.patch.object(agent, "ask", side_effect=kind("private detail")):
+    def test_a_failed_turn_frees_the_door_once_he_has_gone_quiet(self):
+        for kind in (RuntimeError, ConnectionError):
+            with self.subTest(kind=kind), mock.patch.object(agent, "ask", side_effect=kind("secret words")):
                 self.assertEqual(self.review(), (502, {"error": {"message": "no answer from him"}}))
-                self.assertIn(f"no answer from him ({kind.__name__})", self.logged)
-        self.assertEqual(self.review()[0], 200)
+            self.assertNotIn("secret", " ".join(self.logged))
+            self.assertEqual(self.review(), (409, {"error": {"message": "an earlier turn may still be running"}}))
+            door.current.stray -= door.QUIET_SECONDS
+            self.assertEqual(self.review()[0], 200)
 
     def test_only_a_disconnected_desk_is_ignored(self):
         with mock.patch.object(door.Handler, "reply", side_effect=BrokenPipeError), self.assertRaises(http.client.RemoteDisconnected):
@@ -221,8 +226,8 @@ class DoorTest(unittest.TestCase):
 
     def ask_model(self, path=door.CHAT, **body):
         """A request made while a review is open."""
-        door.review_open.set()
-        self.addCleanup(door.review_open.clear)
+        if door.current.review is None or door.current.review.over:
+            door.current.review = door.Review()
         return self.send(self.model, path, json.dumps({"model": "fleet", "messages": [], **body}))
 
     def test_nothing_can_start_by_itself(self):
@@ -234,6 +239,8 @@ class DoorTest(unittest.TestCase):
             answer.read()
             return answer.status
 
+        self.assertEqual(self.review()[0], 409, "he must go quiet first")
+        door.current.stray -= door.QUIET_SECONDS
         with mock.patch.object(agent, "ask", during):
             self.assertEqual(self.review(), (200, {"answer": 200}))
         self.assertEqual(self.send(self.model, door.CHAT, '{"model": "fleet"}').status, 403)
@@ -273,6 +280,52 @@ class DoorTest(unittest.TestCase):
         self.gateway.kind, self.gateway.parts = "application/json", [b'{"choices": []}']
         with mock.patch.object(door, "stop_problem", side_effect=[None, None, "the stop switch is on"]):
             self.assertEqual(self.ask_model().status, 502)
+
+    def test_a_reply_cannot_carry_on_into_the_next_review(self):
+        answer = self.first_stream_piece(TWO, END)
+        door.current.review.end("the review is over")
+        door.current.review = door.Review()
+        self.gateway.go_on.set()
+        with self.assertRaises(ConnectionError):
+            answer.read()
+
+    def test_letting_go_of_the_stop_switch_brings_no_answer_back(self):
+        def on_and_off(_, deadline):
+            self.stop.touch()
+            self.ask_model().read()
+            self.stop.unlink()
+            return "STATUS: OK"
+
+        with mock.patch.object(agent, "ask", on_and_off):
+            self.assertEqual(self.review()[0], 503)
+
+    def test_the_stop_switch_ends_a_silent_reply(self):
+        self.gateway.parts = [ONE, END]
+        self.gateway.go_on.clear()
+        self.addCleanup(self.gateway.go_on.set)
+        waited = []
+
+        def during(_, deadline):
+            answer = self.send(self.model, door.CHAT, '{"model": "fleet", "messages": [], "stream": true}')
+            self.assertEqual(answer.read(len(ONE)), ONE)
+            self.stop.touch()
+            started = time.monotonic()
+            with self.assertRaises(ConnectionError):
+                answer.read()
+            waited.append(time.monotonic() - started)
+            return "STATUS: OK"
+
+        with mock.patch.object(agent, "ask", during):
+            self.assertEqual(self.review()[0], 503)
+        self.assertLess(waited[0], 3)
+
+    def test_a_finished_stream_does_not_wait_for_the_gateway_to_hang_up(self):
+        self.gateway.parts = [ONE + END]
+        self.gateway.go_on.clear()
+        self.addCleanup(self.gateway.go_on.set)
+        started = time.monotonic()
+        self.assertEqual(self.ask_model(stream=True).read(), ONE + END)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_a_line_other_readers_would_split_is_held_back(self):
         hidden = piece("terminal")

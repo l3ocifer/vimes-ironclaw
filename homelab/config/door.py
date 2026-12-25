@@ -25,6 +25,7 @@ import threading
 import time
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import agent
@@ -38,10 +39,12 @@ REVIEW_BODY = 96 * 1024
 MODEL_SECONDS = 190
 REVIEW_SECONDS = 240
 CHECK_EVERY = 30
+# A turn that got no answer may still be running. It must have gone quiet for this long.
+QUIET_SECONDS = 30
 
 model_slots = threading.BoundedSemaphore(4)
 one_review = threading.Lock()
-review_open = threading.Event()  # set once his limits are known to hold
+current = SimpleNamespace(review=None, stray=float("-inf"))  # `stray`: when he last asked the model outside a review
 state = ["still starting"]  # Runtime limits. The stop switch is checked live.
 noted = set()
 
@@ -155,6 +158,40 @@ def interrupt(link):
         link.shutdown(socket.SHUT_RDWR)
 
 
+class Review:
+    """One batch that was let in. Each model request belongs to one review and ends with it."""
+
+    def __init__(self):
+        self.over, self.links, self.lock, self.closed = None, set(), threading.Lock(), threading.Event()
+
+    def add(self, link):
+        with self.lock:
+            if self.over:
+                raise ValueError(self.over)
+            self.links.add(link)
+
+    def end(self, why):
+        """The first reason stays, so letting go of the stop switch brings nothing back."""
+        with self.lock:
+            self.over = self.over or why
+            links, self.links = self.links, set()
+        if links:
+            current.stray = time.monotonic()
+        for link in links:
+            interrupt(link)
+        self.closed.set()
+
+    def problem(self):
+        if stopped := stop_problem():
+            self.end(stopped)
+        return self.over
+
+    def guard(self):
+        """Notice the stop switch even while the model says nothing."""
+        while not self.closed.wait(1):
+            self.problem()
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # for a caller that stops sending or reading
 
@@ -206,16 +243,16 @@ class Model(Handler):
     """His model requests. Listens inside the pod only."""
 
     def unavailable(self):
-        if stopped := stop_problem():
-            return stopped
-        if not review_open.is_set():
-            note("refused a model request while no review was open")
-            return "no review is open"
-        return None
+        problem = self.review.problem() if self.review else stop_problem() or "no review is open"
+        if problem:
+            current.stray = time.monotonic()
+            note("refused a model request: " + problem)
+        return problem
 
     def do_POST(self):
         if self.path != CHAT:
             return self.refuse(404, "only chat requests are passed on")
+        self.review = current.review
         if problem := self.unavailable():
             return self.refuse(403, problem)
         if not model_slots.acquire(blocking=False):
@@ -238,11 +275,13 @@ class Model(Handler):
         target = urlsplit(os.environ["GATEWAY_URL"])
         deadline = time.monotonic() + MODEL_SECONDS
         upstream = http.client.HTTPConnection(target.hostname, target.port, timeout=MODEL_SECONDS)
-        started, timer = False, None
+        started, timer, link = False, None, None
         try:
             upstream.connect()
+            link = upstream.sock
+            self.review.add(link)
             # A socket timeout alone can be extended by a byte at a time, even in the headers.
-            timer = threading.Timer(time_left(deadline), interrupt, args=(upstream.sock,))
+            timer = threading.Timer(time_left(deadline), interrupt, args=(link,))
             timer.daemon = True
             timer.start()
             upstream.request("POST", CHAT, body, {
@@ -272,12 +311,12 @@ class Model(Handler):
         finally:
             if timer is not None:
                 timer.cancel()
+            self.review.links.discard(link)
             upstream.close()
 
     def pieces(self, answer, deadline, streamed):
         """The reply, checked before each piece is passed on. A bad piece ends it, and so does the stop switch."""
         whole = bytearray()
-        done = False
         while True:
             piece = answer.readline(MODEL_LINE) if streamed else answer.read1(65536)
             if time.monotonic() >= deadline:
@@ -289,7 +328,7 @@ class Model(Handler):
                 if len(whole) > MODEL_BODY:
                     raise ValueError
                 continue
-            self.still_wanted(done)
+            self.still_wanted()
             text = piece.rstrip(b"\n").removesuffix(b"\r")
             # Other readers also end a line at a lone \r, so only plain lines go through.
             if len(piece) == MODEL_LINE or b"\r" in text or text and not text.startswith((b"data:", b":")):
@@ -298,21 +337,20 @@ class Model(Handler):
             if data not in (b"", b"[DONE]") and not self.passes(data):
                 raise ValueError
             if data == b"[DONE]" and piece.endswith(b"\n"):
-                done = True
+                yield b"data: [DONE]\n\n"
+                return
             yield piece
         if answer.length:
             raise http.client.IncompleteRead(whole, answer.length)
         if streamed:
-            if not done:
-                raise ValueError("model stream ended without [DONE]")
-        else:
-            self.still_wanted()
-            if answer.status == 200 and not self.passes(whole):
-                raise ValueError
-            yield whole
+            raise ValueError("model stream ended without [DONE]")
+        self.still_wanted()
+        if answer.status == 200 and not self.passes(whole):
+            raise ValueError
+        yield whole
 
-    def still_wanted(self, done=False):
-        if not done and (problem := self.unavailable()):
+    def still_wanted(self):
+        if problem := self.unavailable():
             raise ValueError(problem)
 
     def passes(self, raw):
@@ -348,24 +386,31 @@ class Door(Handler):
             return self.refuse(422, "codes only")
         if not one_review.acquire(blocking=False):
             return self.refuse(409, "busy with another batch")
+        review = Review()
         try:
+            if time.monotonic() - current.stray < QUIET_SECONDS:
+                return self.refuse(409, "an earlier turn may still be running")
             found = problems()
             state[:] = found
             found = with_stop(found)
             if found:
                 log("turned a batch away: " + "; ".join(found))
                 return self.refuse(503, "; ".join(found))
-            review_open.set()
+            current.review = review
+            threading.Thread(target=review.guard, daemon=True).start()
             answer = agent.ask(text, time.monotonic() + REVIEW_SECONDS)
-            if stopped := stop_problem():
+            if stopped := review.problem():
                 log("dropped his answer: " + stopped)
                 return self.refuse(503, stopped)
+            review.end("the review is over")
             return self.reply(200, {"answer": answer})
         except Exception as error:
+            current.stray = time.monotonic()
             log(f"no answer from him ({type(error).__name__})")
             return self.refuse(502, "no answer from him")
         finally:
-            review_open.clear()
+            current.review = None
+            review.end("the review is over")
             one_review.release()
 
 

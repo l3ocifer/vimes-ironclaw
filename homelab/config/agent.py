@@ -159,10 +159,16 @@ def ask(text, deadline):
                    {"content": text, "thread_id": thread, "client_action_id": str(uuid.uuid4())})
     if sent.get("outcome") != "submitted":
         raise RuntimeError("not accepted")
+    unusable = False
     while (left := deadline - time.monotonic()) > 0:
         time.sleep(min(2, left))
         for message in reversed(in_time(f"/threads/{thread}/timeline").get("messages", [])):
             said = message.get("content")
-            if (message.get("kind"), message.get("status")) == ("assistant", "finalized") and isinstance(said, str) and said.strip():
+            if (message.get("kind"), message.get("status")) != ("assistant", "finalized"):
+                continue
+            if isinstance(said, str) and said.strip():
                 return said
+            unusable = True
+    if unusable:
+        return ""  # he did finish, so the desk counts this as an answer it can't use
     raise TimeoutError
